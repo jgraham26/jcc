@@ -134,10 +134,19 @@ static Operand gen_addr(Node *node) {
 }
 
 static Operand emit_load(Operand addr, Type *ty) {
-    if (ty->kind == TY_ARRAY || ty->kind == TY_STRUCT ||
-        ty->kind == TY_UNION || ty->kind == TY_FUNC) {
+    // Aggregates are represented by their address. Keep the aggregate type on
+    // the operand for structs/unions so by-value call args are classified as
+    // aggregates (copied) instead of plain pointers.
+
+    if (ty->kind == TY_STRUCT || ty->kind == TY_UNION) {
+        addr.ty = ty;
         return addr;
     }
+
+    if (ty->kind == TY_ARRAY || ty->kind == TY_FUNC) {
+        return addr;
+    }
+
     Operand dst = new_temp(ty);
     emit(IR_LOAD, dst, addr, op_none());
     return dst;
@@ -424,21 +433,28 @@ static Operand gen_expr(Node *node) {
             nargs++;
 
         Operand *arg_temps = calloc(nargs > 0 ? nargs : 1, sizeof(Operand));
+        Type **arg_tys = calloc(nargs > 0 ? nargs : 1, sizeof(Type));
         int idx = 0;
-        for (Node *a = node->args; a; a = a->next)
+        for (Node *a = node->args; a; a = a->next) {
+            arg_tys[idx] = a->ty;
             arg_temps[idx++] = gen_expr(a);
+        }
 
         Operand fn_addr = gen_expr(node->lhs);
 
         for (int i = 0; i < nargs; i++) {
             IRInst *arg_inst = emit(IR_ARG, op_none(), arg_temps[i], op_none());
             arg_inst->aux = i;
+            if (arg_tys[i] && (arg_tys[i]->kind == TY_STRUCT || arg_tys[i]->kind == TY_UNION))
+                arg_inst->ret_ty = arg_tys[i];
         }
+        free(arg_tys);
         free(arg_temps);
 
         Operand dst = (node->ty->kind == TY_VOID) ? op_none() : new_temp(node->ty);
         IRInst *call_inst = emit(IR_CALL, dst, fn_addr, op_none());
         call_inst->aux = nargs;
+        call_inst->ret_ty = node->ty;
         return dst;
     }
 
@@ -484,6 +500,17 @@ static Operand gen_expr(Node *node) {
         Operand ap = gen_expr(node->lhs);
         Operand dst = new_temp(node->ty);
         emit(IR_VA_ARG, dst, ap, op_none());
+        return dst;
+    }
+
+    case ND_BSWAP16:
+    case ND_BSWAP32:
+    case ND_BSWAP64: {
+        Operand src = gen_expr(node->lhs);
+        Operand dst = new_temp(node->ty);
+        IROp op = (node->kind == ND_BSWAP16) ? IR_BSWAP16 :
+                  (node->kind == ND_BSWAP32) ? IR_BSWAP32 : IR_BSWAP64;
+        emit(op, dst, src, op_none());
         return dst;
     }
 
@@ -725,6 +752,9 @@ void dump_tac(IRFunc *ir_list) {
                 printf("ret");
                 if (in->src1.kind != OP_NONE) { printf(" "); print_operand(in->src1); }
                 break;
+            case IR_BSWAP16: print_operand(in->dst); printf(" = bswap16 "); print_operand(in->src1); break;
+            case IR_BSWAP32: print_operand(in->dst); printf(" = bswap32 "); print_operand(in->src1); break;
+            case IR_BSWAP64: print_operand(in->dst); printf(" = bswap64 "); print_operand(in->src1); break;
             default:
                 break;
             }
@@ -771,7 +801,7 @@ static bool is_noop_cast(Type *dst, Type *src) {
     if (!dst || !src) return dst == src;
     bool dst_int_or_ptr = (dst->kind != TY_FLOAT && dst->kind != TY_DOUBLE && dst->kind != TY_LDOUBLE);
     bool src_int_or_ptr = (src->kind != TY_FLOAT && src->kind != TY_DOUBLE && src->kind != TY_LDOUBLE);
-    if (dst_int_or_ptr && src_int_or_ptr && dst->size == src->size)
+    if (dst_int_or_ptr && src_int_or_ptr && dst->size == src->size && !(dst->kind == TY_BOOL && src->kind == TY_BOOL))
         return true;
     return dst->kind == src->kind && dst->size == src->size;
 }
@@ -1035,7 +1065,35 @@ void optimize_tac(IRFunc *ir_list, const OptConfig *opt) {
             // Pass 5: Constant folding on binary ops with two immediate operands
             if (opt->fold_constants) {
                 for (IRInst *in = fn->head; in; in = in->next) {
-                    if (in->src1.kind == OP_IMM && in->src2.kind == OP_IMM) {
+                    if (in->src1.kind == OP_IMM &&
+                        (in->op == IR_BSWAP16 || in->op == IR_BSWAP32 || in->op == IR_BSWAP64)) {
+                        uint64_t v = (uint64_t)in->src1.ival;
+                        uint64_t res = 0;
+                        if (in->op == IR_BSWAP16) {
+                            uint16_t x = (uint16_t)v;
+                            res = (uint16_t)((x >> 8) | (x << 8));
+                        } else if (in->op == IR_BSWAP32) {
+                            uint32_t x = (uint32_t)v;
+                            res = ((x & 0x000000FFu) << 24) |
+                                  ((x & 0x0000FF00u) << 8)  |
+                                  ((x & 0x00FF0000u) >> 8)  |
+                                  ((x & 0xFF000000u) >> 24);
+                        } else {
+                            res = ((v & 0x00000000000000FFULL) << 56) |
+                                  ((v & 0x000000000000FF00ULL) << 40) |
+                                  ((v & 0x0000000000FF0000ULL) << 24) |
+                                  ((v & 0x00000000FF000000ULL) << 8)  |
+                                  ((v & 0x000000FF00000000ULL) >> 8)  |
+                                  ((v & 0x0000FF0000000000ULL) >> 24) |
+                                  ((v & 0x00FF000000000000ULL) >> 40) |
+                                  ((v & 0xFF00000000000000ULL) >> 56);
+                        }
+                        in->op = IR_IMM;
+                        in->src1 = op_imm((int64_t)res, in->dst.ty);
+                        in->src2 = op_none();
+                        changed = true;
+                        continue;
+                    } else if (in->src1.kind == OP_IMM && in->src2.kind == OP_IMM) {
                         int64_t a = in->src1.ival, b = in->src2.ival, res = 0;
                         bool folded = true;
                         switch (in->op) {

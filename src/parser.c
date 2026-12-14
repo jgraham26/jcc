@@ -217,7 +217,7 @@ static void add_type(Node *node) {
     case ND_ASSIGN:
         if (node->lhs->ty->kind == TY_ARRAY)
             error_tok(node->lhs->tok, "not an lvalue");
-        if (node->lhs->ty->kind != TY_STRUCT)
+        if (node->lhs->ty->kind != TY_STRUCT && node->lhs->ty->kind != TY_UNION)
             node->rhs = new_cast(node->rhs, node->lhs->ty);
         node->ty = node->lhs->ty;
         return;
@@ -286,7 +286,7 @@ static void add_type(Node *node) {
                 return;
             }
         }
-        error_tok(node->tok, "statement expression returning void is not supported");
+        node->ty = ty_void;
         return;
     default:
         return;
@@ -614,7 +614,8 @@ static bool is_typename(Token *tok) {
         "void", "_Bool", "char", "short", "int", "long", "struct", "union",
         "typedef", "enum", "static", "extern", "signed", "unsigned",
         "const", "volatile", "inline", "restrict", "float", "double",
-        "__restrict__", "__inline__", "__volatile__",
+        "__restrict", "__restrict__", "__inline", "__inline__",
+        "__volatile", "__volatile__", "__const", "__signed", "__signed__",
     };
     for (size_t i = 0; i < sizeof(kw) / sizeof(kw[0]); i++)
         if (equal(tok, kw[i]))
@@ -667,11 +668,13 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr) {
             continue;
         }
 
-        // Qualifiers (accepted and recorded/ignored for simplicity)
+        // Qualifiers
         if (consume(&tok, tok, "const") || consume(&tok, tok, "volatile") ||
             consume(&tok, tok, "inline") || consume(&tok, tok, "restrict") ||
-            consume(&tok, tok, "__restrict__") || consume(&tok, tok, "__inline__") ||
-            consume(&tok, tok, "__volatile__")) {
+            consume(&tok, tok, "__restrict") || consume(&tok, tok, "__restrict__") ||
+            consume(&tok, tok, "__inline") || consume(&tok, tok, "__inline__") ||
+            consume(&tok, tok, "__volatile") || consume(&tok, tok, "__volatile__") ||
+            consume(&tok, tok, "__const")) {
             continue;
         }
 
@@ -704,7 +707,7 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr) {
         else if (equal(tok, "long"))     counter += LONG;
         else if (equal(tok, "float"))    counter += FLOAT;
         else if (equal(tok, "double"))   counter += DOUBLE;
-        else if (equal(tok, "signed"))   counter |= SIGNED;
+        else if (equal(tok, "signed") || equal(tok, "__signed") || equal(tok, "__signed__")) counter |= SIGNED;
         else if (equal(tok, "unsigned")) counter |= UNSIGNED;
         else
             error_tok(tok, "internal error in declspec");
@@ -2240,6 +2243,13 @@ static Node *postfix(Token **rest, Token *tok) {
         tok = skip(tok, ")");
 
         if (equal(tok, "{")) {
+            if (!current_fn) {
+                Obj *var = new_gvar(new_unique_name(), ty);
+                var->is_definition = true;
+                var->is_static = true;
+                gvar_initializer(rest, tok, var);
+                return new_var_node(var, start);
+            }
             Obj *var = new_lvar("", ty);
             Node *lhs = lvar_initializer(rest, tok, var);
             Node *rhs = new_var_node(var, start);
@@ -2292,6 +2302,9 @@ static Node *postfix(Token **rest, Token *tok) {
 
 static Node *primary(Token **rest, Token *tok) {
     Token *start = tok;
+
+    if (equal(tok, "__extension__"))
+        return unary(rest, tok->next);
 
     // GNU statement expression: ({ stmt1; stmt2; expr; })
     if (equal(tok, "(") && equal(tok->next, "{")) {
@@ -2374,6 +2387,39 @@ static Node *primary(Token **rest, Token *tok) {
         return node;
     }
 
+    if (equal(tok, "__builtin_bswap16") ||
+        equal(tok, "__builtin_bswap32") ||
+        equal(tok, "__builtin_bswap64")) {
+        
+        Token *start = tok;
+        bool is16 = equal(tok, "__builtin_bswap16");
+        bool is32 = equal(tok, "__builtin_bswap32");
+        tok = skip(tok->next, "(");
+        Node *arg = assign(&tok, tok);
+        *rest = skip(tok, ")");
+
+        Type *target_ty = is16 ? ty_ushort : (is32 ? ty_uint : ty_ulong);
+        Node *node = new_unary(is16 ? ND_BSWAP16 : (is32 ? ND_BSWAP32 : ND_BSWAP64),
+                               new_cast(arg, target_ty), start);
+        node->ty = target_ty;
+        return node;
+    }
+
+    if (equal(tok, "__func__") || equal(tok, "__FUNCTION__") || equal(tok, "__PRETTY_FUNCTION__")) {
+        const char *name = current_fn ? current_fn->name : "";
+        int len = (int)strlen(name) + 1;
+        Type *ty = array_of(ty_char, len);
+        Obj *var = new_gvar(new_unique_name(), ty);
+        var->is_definition = true;
+        var->is_static = true;
+        var->is_rodata = true;
+        var->init_data = malloc(len);
+        memcpy(var->init_data, name, len);
+        *rest = tok->next;
+        return new_var_node(var, tok);
+    }
+
+
     if (tok->kind == TK_IDENT) {
         VarScope *sc = find_var(tok);
         *rest = tok->next;
@@ -2404,8 +2450,8 @@ static Node *primary(Token **rest, Token *tok) {
         var->init_data = malloc(tok->str_len);
         memcpy(var->init_data, tok->str, tok->str_len);
         *rest = tok->next;
-        return new_var_node(var, tok);    }
-
+        return new_var_node(var, tok);
+    }
     if (tok->kind == TK_NUM) {
         Node *node = new_node(ND_NUM, tok);
         if (tok->num_kind >= NUM_FLOAT) {

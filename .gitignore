@@ -4,3 +4,4 @@ jcc
 *.i
 *.s
 test
+jcc-self

@@ -1,3 +1,4 @@
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <assert.h>
@@ -9,8 +10,8 @@
 #include "ir.h"
 #include "opt.h"
 
-#define NUM_ALLOC_REGS 10
-#define FIRST_CALLEE_SAVED 5
+#define NUM_ALLOC_REGS 9
+#define FIRST_CALLEE_SAVED 4
 
 static FILE *out;
 static IRFunc *cur_fn;
@@ -22,33 +23,38 @@ static const char *argreg64[] = {"%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"};
 
 
 static const char *alloc_reg64[NUM_ALLOC_REGS] = {
-    "%rsi", "%r8", "%r9", "%r10", "%r11",      // 0..4: caller-saved (safe from %rax/%rcx/%rdx/%rdi)
+    "%r8", "%r9", "%r10", "%r11",      // 0..4: caller-saved (safe from %rax/%rcx/%rdx/%rdi)
     "%rbx", "%r12", "%r13", "%r14", "%r15"     // 5..9: callee-saved
 };
 
 static const char *alloc_reg32[NUM_ALLOC_REGS] = {
-    "%esi", "%r8d", "%r9d", "%r10d", "%r11d",
+    "%r8d", "%r9d", "%r10d", "%r11d",
     "%ebx", "%r12d", "%r13d", "%r14d", "%r15d"
 };
 
 static const char *alloc_reg16[NUM_ALLOC_REGS] = {
-    "%si", "%r8w", "%r9w", "%r10w", "%r11w",
+    "%r8w", "%r9w", "%r10w", "%r11w",
     "%bx", "%r12w", "%r13w", "%r14w", "%r15w"
 };
 
 static const char *alloc_reg8[NUM_ALLOC_REGS] = {
-    "%sil", "%r8b", "%r9b", "%r10b", "%r11b",
+    "%r8b", "%r9b", "%r10b", "%r11b",
     "%bl", "%r12b", "%r13b", "%r14b", "%r15b"
 };
 
 
 static int *temp_slot_map;
+static Type **temp_ty;
 static Obj **direct_local_var; // Non-NULL if temp_id is an IR_ADDR_LOCAL used ONLY in LOAD/STORE
 static Obj **direct_call_fn;
 static int active_temp_count;
+static int saved_reg_bytes;
+static bool *is_struct_buf;
 
-static int *temp_reg;                        // -1 if spilled to stack, else 0..11
+static int *temp_reg;                        // -1 if spilled to stack, else 0..9
 static bool callee_reg_used[NUM_ALLOC_REGS]; // Tracks which callee-saved regs need push/pop
+
+static IROp cur_ir_op;
 
 typedef struct {
     int temp_id;
@@ -76,18 +82,50 @@ static bool is_flonum(Type *ty) {
     return ty && (ty->kind == TY_FLOAT || ty->kind == TY_DOUBLE || ty->kind == TY_LDOUBLE);
 }
 
+static bool is_aggregate(Type *ty) {
+    return ty && (ty->kind == TY_STRUCT || ty->kind == TY_UNION);
+}
+
+static bool is_mem_struct(Type *ty) {
+    return is_aggregate(ty) && ty->size > 16;
+}
+
+static int temp_qwords(int temp_id) {
+    if (is_struct_buf[temp_id] && temp_ty[temp_id] && temp_ty[temp_id]->size > 8)
+        return (temp_ty[temp_id]->size + 7) / 8;
+    return 1;
+}
+
+static void record_temp_type(Operand op) {
+    if (op.kind == OP_TEMP && op.ty && !temp_ty[op.temp_id])
+        temp_ty[op.temp_id] = op.ty;
+}
+
 static void build_temp_slot_map(IRFunc *fn, bool enable_direct_memory) {
     int cap = fn->temp_count > 0 ? fn->temp_count : 1;
     temp_slot_map = malloc(cap * sizeof(int));
+    temp_ty = calloc(cap, sizeof(Type *));
     direct_local_var = calloc(cap, sizeof(Obj *));
     direct_call_fn = calloc(cap, sizeof(Obj *));
     int *use_count = calloc(cap, sizeof(int));
+    is_struct_buf = calloc(cap, sizeof(bool));
 
     for (int i = 0; i < cap; i++)
         temp_slot_map[i] = -1;
 
-    // 1. Record candidate direct local addresses and direct function addresses
+    // 1. Record candidate direct local addresses, direct call targets, and temp types
     for (IRInst *in = fn->head; in; in = in->next) {
+        record_temp_type(in->dst);
+        record_temp_type(in->src1);
+        record_temp_type(in->src2);
+        if (in->op == IR_CALL && in->dst.kind == OP_TEMP) {
+            Type* rt = in->ret_ty ? in->ret_ty : in->dst.ty;
+            if (is_aggregate(rt)) {
+                temp_ty[in->dst.temp_id] = rt;
+                is_struct_buf[in->dst.temp_id] = true;
+            }
+        }
+
         if (enable_direct_memory && in->op == IR_ADDR_LOCAL && in->dst.kind == OP_TEMP) {
             if (in->src1.var->align <= 16)
                 direct_local_var[in->dst.temp_id] = in->src1.var;
@@ -148,7 +186,7 @@ static void build_temp_slot_map(IRFunc *fn, bool enable_direct_memory) {
         }
     }
 
-    // 3. Allocate stack slots only for remaining temporaries
+    // 3. Allocate multi-qword stack slots for remaining temporaries
     active_temp_count = 0;
     for (IRInst *in = fn->head; in; in = in->next) {
         if (in->op == IR_ADDR_LOCAL && in->dst.kind == OP_TEMP &&
@@ -166,7 +204,9 @@ static void build_temp_slot_map(IRFunc *fn, bool enable_direct_memory) {
                 int id = ops[i].temp_id;
                 if (temp_slot_map[id] == -1 &&
                     ((!direct_local_var[id] && !direct_call_fn[id]) || use_count[id] > 0)) {
-                    temp_slot_map[id] = active_temp_count++;
+                    int qw = temp_qwords(id);
+                    active_temp_count += qw;
+                    temp_slot_map[id] = active_temp_count - 1;
                 }
             }
         }
@@ -179,16 +219,58 @@ static void build_temp_slot_map(IRFunc *fn, bool enable_direct_memory) {
 static int temp_offset(int temp_id) {
     int slot = temp_slot_map[temp_id];
     assert(slot >= 0 && "referencing unmapped virtual temporary");
-    return -(cur_fn->fn_obj->stack_size + (slot + 1) * 8);
+    return -(saved_reg_bytes + cur_fn->fn_obj->stack_size + (slot + 1) * 8);
 }
 
 // Load an integer/pointer Operand into a 64-bit general-purpose register
 static void load_op_gpr(Operand op, const char *reg64, const char *reg32) {
     if (op.kind == OP_IMM) {
-        emit_asm("movq $%lld, %s", (long long)op.ival, reg64);
+        emit_asm("movabsq $%lld, %s", (long long)op.ival, reg64);
         return;
     }
-    assert(op.kind == OP_TEMP);
+    if (op.kind == OP_FIMM) {
+        if (op.ty && op.ty->kind == TY_FLOAT) {
+            float f = (float)op.fval;
+            uint32_t bits = 0;
+            memcpy(&bits, &f, 4);
+            emit_asm("movl $%u, %s", bits, reg32);
+        } else {
+            double d = (double)op.fval;
+            uint64_t bits = 0;
+            memcpy(&bits, &d, 8);
+            emit_asm("movabsq $%llu, %s", (unsigned long long)bits, reg64);
+        }
+        return;
+    }
+    if (op.kind == OP_VAR) {
+        if (is_aggregate(op.ty)) {
+            emit_asm("leaq %d(%%rbp), %s", op.var->offset, reg64);
+            return;
+        }
+        int sz = op.ty ? op.ty->size : 8;
+        bool uns = op.ty ? op.ty->is_unsigned : false;
+        int off = op.var->offset;
+        if (sz == 1)
+            emit_asm("%s %d(%%rbp), %s", uns ? "movzbl" : "movsbl", off, reg32);
+        else if (sz == 2)
+            emit_asm("%s %d(%%rbp), %s", uns ? "movzwl" : "movswl", off, reg32);
+        else if (sz == 4)
+            emit_asm("%s %d(%%rbp), %s", uns ? "movl" : "movslq", off, uns ? reg32 : reg64);
+        else
+            emit_asm("movq %d(%%rbp), %s", off, reg64);
+        return;
+    }
+    if (op.kind != OP_TEMP) {
+        fprintf(stderr, "load_op_gpr: unexpected op.kind=%d at ir_op=%d in %s\n",
+                op.kind, cur_ir_op, cur_fn && cur_fn->fn_obj ? cur_fn->fn_obj->name : "?");
+        assert(op.kind == OP_TEMP);
+    }
+
+    if (is_struct_buf[op.temp_id]) {
+        emit_asm("leaq %d(%%rbp), %s", temp_offset(op.temp_id), reg64);
+        return;
+    }
+
     int sz = op.ty ? op.ty->size : 8;
     bool uns = op.ty ? op.ty->is_unsigned : false;
     int r = temp_reg[op.temp_id];
@@ -329,6 +411,7 @@ static const char *obj_symbol(Obj *obj) {
 }
 
 static void gen_ir_inst(IRInst *in, Operand *pending_args, int *pending_arg_cap) {
+    cur_ir_op = in->op;
     switch (in->op) {
     case IR_LABEL:
         fprintf(out, "%s:\n", in->src1.label);
@@ -525,8 +608,16 @@ static void gen_ir_inst(IRInst *in, Operand *pending_args, int *pending_arg_cap)
         return;
 
     case IR_MEMCPY:
-        load_op_gpr(in->dst, "%rdi", "%edi");
-        load_op_gpr(in->src1, "%rsi", "%esi");
+        if (in->dst.kind == OP_VAR)
+            emit_asm("leaq %d(%%rbp), %%rdi", in->dst.var->offset);
+        else
+            load_op_gpr(in->dst, "%rdi", "%edi");
+
+        if (in->src1.kind == OP_VAR)
+            emit_asm("leaq %d(%%rbp), %%rsi", in->src1.var->offset);
+        else
+            load_op_gpr(in->src1, "%rsi", "%esi");
+
         emit_asm("movl $%d, %%ecx", in->aux);
         emit_asm("rep movsb");
         return;
@@ -644,84 +735,133 @@ static void gen_ir_inst(IRInst *in, Operand *pending_args, int *pending_arg_cap)
     }
 
     case IR_ARG:
-        if (in->aux < *pending_arg_cap)
+        if (in->aux < *pending_arg_cap) {
             pending_args[in->aux] = in->src1;
+            if (in->ret_ty && is_aggregate(in->ret_ty))
+                pending_args[in->aux].ty = in->ret_ty;
+        }
         return;
 
     case IR_CALL: {
-        int gp = 0, fp = 0;
-        int stack_args = 0;
+        Type *ret_ty = in->ret_ty ? in->ret_ty : in->dst.ty;
+        bool has_sret = is_mem_struct(ret_ty);
+        int gp = has_sret ? 1 : 0;
+        int fp = 0;
+        int stack_bytes = 0;
+
+        bool on_stack[64] = {0};
+        int reg_gp_start[64] = {0};
+        int reg_fp_start[64] = {0};
+        int stack_arg_off[64] = {0};
 
         for (int i = 0; i < in->aux; i++) {
-            if (is_flonum(pending_args[i].ty)) {
-                if (fp++ >= 8) stack_args++;
+            Type *aty = pending_args[i].ty;
+            if (is_aggregate(aty)) {
+                int qwords = (aty->size + 7) / 8;
+                if (aty->size <= 16 && gp + qwords <= 6) {
+                    reg_gp_start[i] = gp;
+                    gp += qwords;
+                } else {
+                    on_stack[i] = true;
+                    int a = (aty->align > 8) ? aty->align : 8;
+                    stack_bytes = align_to(stack_bytes, a);
+                    stack_arg_off[i] = stack_bytes;
+                    stack_bytes += align_to(aty->size, 8);
+                }
+            } else if (is_flonum(aty)) {
+                if (fp < 8) {
+                    reg_fp_start[i] = fp++;
+                } else {
+                    on_stack[i] = true;
+                    stack_arg_off[i] = stack_bytes;
+                    stack_bytes += 8;
+                }
             } else {
-                if (gp++ >= 6) stack_args++;
+                if (gp < 6) {
+                    reg_gp_start[i] = gp++;
+                } else {
+                    on_stack[i] = true;
+                    stack_arg_off[i] = stack_bytes;
+                    stack_bytes += 8;
+                }
             }
         }
 
-        // Maintain 16-byte stack alignment before call
-        if (stack_args % 2 == 1)
-            emit_asm("subq $8, %%rsp");
+        int total_stack_args = align_to(stack_bytes, 16);
 
-        // 1. Push stack-spilled arguments right-to-left (beyond 6 GP / 8 XMM)
-        for (int i = in->aux - 1; i >= 0; i--) {
-            int g_idx = 0, f_idx = 0;
-            for (int j = 0; j < i; j++) {
-                if (is_flonum(pending_args[j].ty)) f_idx++;
-                else g_idx++;
+        // 1. Allocate 16-byte-aligned stack-argument area and copy stack arguments first
+        if (total_stack_args > 0) {
+            emit_asm("subq $%d, %%rsp", total_stack_args);
+            for (int i = 0; i < in->aux; i++) {
+                if (!on_stack[i])
+                    continue;
+                Type *aty = pending_args[i].ty;
+                if (is_aggregate(aty)) {
+                    load_op_gpr(pending_args[i], "%rsi", "%esi");
+                    emit_asm("leaq %d(%%rsp), %%rdi", stack_arg_off[i]);
+                    emit_asm("movl $%d, %%ecx", aty->size);
+                    emit_asm("rep movsb");
+                } else if (is_flonum(aty)) {
+                    load_op_xmm(pending_args[i], 0);
+                    emit_asm("movsd %%xmm0, %d(%%rsp)", stack_arg_off[i]);
+                } else {
+                    load_op_gpr(pending_args[i], "%rax", "%eax");
+                    emit_asm("movq %%rax, %d(%%rsp)", stack_arg_off[i]);
+                }
             }
-            if (is_flonum(pending_args[i].ty) && f_idx >= 8) {
+        }
+
+        // 2. Push register arguments temporarily before allocating stack-arg area
+        for (int i = 0; i < in->aux; i++) {
+            if (on_stack[i])
+                continue;
+            Type *aty = pending_args[i].ty;
+            if (is_aggregate(aty)) {
+                int qwords = (aty->size + 7) / 8;
+                load_op_gpr(pending_args[i], "%rax", "%eax");
+                for (int q = 0; q < qwords; q++)
+                    emit_asm("pushq %d(%%rax)", q * 8);
+            } else if (is_flonum(aty)) {
                 load_op_xmm(pending_args[i], 0);
                 emit_asm("subq $8, %%rsp");
                 emit_asm("movsd %%xmm0, (%%rsp)");
-            } else if (!is_flonum(pending_args[i].ty) && g_idx >= 6) {
+            } else {
                 load_op_gpr(pending_args[i], "%rax", "%eax");
                 emit_asm("pushq %%rax");
             }
         }
 
-        // 2. Push register arguments temporarily so parallel moves never clobber
-        //    each other or the function pointer in %rcx/%rdx/%rsi/%r8/%r9
-        int reg_gp_count = 0, reg_fp_count = 0;
-        for (int i = 0; i < in->aux; i++) {
-            if (is_flonum(pending_args[i].ty)) {
-                if (reg_fp_count < 8) {
-                    load_op_xmm(pending_args[i], 0);
-                    emit_asm("subq $8, %%rsp");
-                    emit_asm("movsd %%xmm0, (%%rsp)");
-                    reg_fp_count++;
-                }
-            } else {
-                if (reg_gp_count < 6) {
-                    load_op_gpr(pending_args[i], "%rax", "%eax");
-                    emit_asm("pushq %%rax");
-                    reg_gp_count++;
-                }
-            }
+        // Load indirect call target into %r10 BEFORE popping into %rsi/%r8/%r9
+        bool is_direct = (in->src1.kind == OP_TEMP && direct_call_fn[in->src1.temp_id] != NULL);
+        if (!is_direct) {
+            load_op_gpr(in->src1, "%r10", "%r10d");
         }
 
         // 3. Pop register arguments in reverse order into their ABI registers
-        int pop_gp = reg_gp_count, pop_fp = reg_fp_count;
         for (int i = in->aux - 1; i >= 0; i--) {
-            int g_idx = 0, f_idx = 0;
-            for (int j = 0; j < i; j++) {
-                if (is_flonum(pending_args[j].ty)) f_idx++;
-                else g_idx++;
-            }
-            if (is_flonum(pending_args[i].ty) && f_idx < 8) {
-                pop_fp--;
-                emit_asm("movsd (%%rsp), %%xmm%d", pop_fp);
+            if (on_stack[i])
+                continue;
+            Type *aty = pending_args[i].ty;
+            if (is_aggregate(aty)) {
+                int qwords = (aty->size + 7) / 8;
+                for (int q = qwords - 1; q >= 0; q--)
+                    emit_asm("popq %s", argreg64[reg_gp_start[i] + q]);
+            } else if (is_flonum(aty)) {
+                emit_asm("movsd (%%rsp), %%xmm%d", reg_fp_start[i]);
                 emit_asm("addq $8, %%rsp");
-            } else if (!is_flonum(pending_args[i].ty) && g_idx < 6) {
-                pop_gp--;
-                emit_asm("popq %s", argreg64[pop_gp]);
+            } else {
+                emit_asm("popq %s", argreg64[reg_gp_start[i]]);
             }
         }
 
-        // 4. Load target function address AFTER all argument registers are populated
-        emit_asm("movb $%d, %%al", reg_fp_count);
-        if (in->src1.kind == OP_TEMP && direct_call_fn[in->src1.temp_id] != NULL) {
+        // Pass hidden sret buffer address in %rdi
+        if (has_sret) {
+            emit_asm("leaq %d(%%rbp), %%rdi", temp_offset(in->dst.temp_id));
+        }
+
+        // 4. Emit call
+        emit_asm("movb $%d, %%al", fp);
+        if (is_direct) {
             Obj *fn = direct_call_fn[in->src1.temp_id];
             const char* sym = obj_symbol(fn);
             if (!fn->is_definition && !fn->is_static)
@@ -729,28 +869,48 @@ static void gen_ir_inst(IRInst *in, Operand *pending_args, int *pending_arg_cap)
             else
                 emit_asm("call %s", sym);
         } else {
-            load_op_gpr(in->src1, "%r10", "%r10d");
             emit_asm("call *%%r10");
         }
-        int cleanup = (stack_args + (stack_args % 2)) * 8;
-        if (cleanup > 0)
-            emit_asm("addq $%d, %%rsp", cleanup);
+
+        if (total_stack_args > 0)
+            emit_asm("addq $%d, %%rsp", total_stack_args);
 
         if (in->dst.kind != OP_NONE) {
-            if (is_flonum(in->dst.ty))
+            if (has_sret) {
+                // Callee already copied the struct into temp_offset(dst)(%rbp)
+            } else if (is_aggregate(ret_ty)) {
+                int off = temp_offset(in->dst.temp_id);
+                emit_asm("movq %%rax, %d(%%rbp)", off);
+                if (ret_ty->size > 8)
+                    emit_asm("movq %%rdx, %d(%%rbp)", off + 8);
+            } else if (is_flonum(in->dst.ty)) {
                 store_temp_xmm(in->dst, 0);
-            else
+            } else {
                 store_temp_gpr(in->dst, "%rax");
+            }
         }
         return;
     }
 
     case IR_RET:
         if (in->src1.kind != OP_NONE) {
-            if (is_flonum(in->src1.ty))
+            Type *rty = cur_fn->fn_obj->ty->return_ty;
+            if (is_mem_struct(rty)) {
+                emit_asm("movq %d(%%rbp), %%rdi", cur_fn->sret_offset);
+                load_op_gpr(in->src1, "%rsi", "%esi");
+                emit_asm("movl $%d, %%ecx", rty->size);
+                emit_asm("rep movsb");
+                emit_asm("movq %d(%%rbp), %%rax", cur_fn->sret_offset);
+            } else if (is_aggregate(rty)) {
+                load_op_gpr(in->src1, "%rsi", "%esi");
+                emit_asm("movq 0(%%rsi), %%rax");
+                if (rty->size > 8)
+                    emit_asm("movq 8(%%rsi), %%rdx");
+            } else if (is_flonum(in->src1.ty)) {
                 load_op_xmm(in->src1, 0);
-            else
+            } else {
                 load_op_gpr(in->src1, "%rax", "%eax");
+            }
         }
         emit_asm("jmp .L.return.%s", cur_fn->fn_obj->name);
         return;
@@ -862,14 +1022,66 @@ static void gen_ir_inst(IRInst *in, Operand *pending_args, int *pending_arg_cap)
         store_temp_gpr(in->dst, "%rax");
         return;
     }
+    case IR_BSWAP16: {
+        load_op_gpr(in->src1, "%rax", "%eax");
+        emit_asm("rolw $8, %%ax");
+        emit_asm("movzwl %%ax, %%eax");
+        store_temp_gpr(in->dst, "%rax");
+        return;
+    }
+    case IR_BSWAP32: {
+        load_op_gpr(in->src1, "%rax", "%eax");
+        emit_asm("bswapl %%eax");
+        store_temp_gpr(in->dst, "%rax");
+        return;
+    }
+    case IR_BSWAP64: {
+        load_op_gpr(in->src1, "%rax", "%eax");
+        emit_asm("bswapq %%rax");
+        store_temp_gpr(in->dst, "%rax");
+        return;
+    }
     }
 }
 
 
-static void store_incoming_params(Obj *fn) {
+static void store_incoming_params(IRFunc *ir_fn) {
+    Obj* fn = ir_fn->fn_obj;
+
+    // Pass 1: save va_area, hidden sret pointer, and all register passed params
+    // before any stack-arg copy can clobber %rdi/%rsi/%rcx/%rax/%xmm0
+    if (fn->va_area) {
+        int off = fn->va_area->offset;
+        emit_asm("movq %%rdi, %d(%%rbp)", off + 0);
+        emit_asm("movq %%rsi, %d(%%rbp)", off + 8);
+        emit_asm("movq %%rdx, %d(%%rbp)", off + 16);
+        emit_asm("movq %%rcx, %d(%%rbp)", off + 24);
+        emit_asm("movq %%r8,  %d(%%rbp)", off + 32);
+        emit_asm("movq %%r9,  %d(%%rbp)", off + 40);
+        emit_asm("movsd %%xmm0, %d(%%rbp)", off + 48);
+        emit_asm("movsd %%xmm1, %d(%%rbp)", off + 64);
+        emit_asm("movsd %%xmm2, %d(%%rbp)", off + 80);
+        emit_asm("movsd %%xmm3, %d(%%rbp)", off + 96);
+        emit_asm("movsd %%xmm4, %d(%%rbp)", off + 112);
+        emit_asm("movsd %%xmm5, %d(%%rbp)", off + 128);
+        emit_asm("movsd %%xmm6, %d(%%rbp)", off + 144);
+        emit_asm("movsd %%xmm7, %d(%%rbp)", off + 160);
+    }
+
     int gp = 0, fp = 0;
-    for (Obj *p = fn->params; p; p = p->next) {
-        if (is_flonum(p->ty)) {
+    if (is_mem_struct(fn->ty->return_ty)) {
+        emit_asm("movq %%rdi, %d(%%rbp)", ir_fn->sret_offset);
+        gp = 1;
+    }
+
+for (Obj *p = fn->params; p; p = p->next) {
+        if (is_aggregate(p->ty)) {
+            int qwords = (p->ty->size + 7) / 8;
+            if (p->ty->size <= 16 && gp + qwords <= 6) {
+                for (int i = 0; i < qwords; i++)
+                    emit_asm("movq %s, %d(%%rbp)", argreg64[gp++], p->offset + i * 8);
+            }
+        } else if (is_flonum(p->ty)) {
             if (fp < 8) {
                 if (p->ty->kind == TY_FLOAT)
                     emit_asm("movss %%xmm%d, %d(%%rbp)", fp++, p->offset);
@@ -891,22 +1103,54 @@ static void store_incoming_params(Obj *fn) {
         }
     }
 
-    if (fn->va_area) {
-        int off = fn->va_area->offset;
-        emit_asm("movq %%rdi, %d(%%rbp)", off + 0);
-        emit_asm("movq %%rsi, %d(%%rbp)", off + 8);
-        emit_asm("movq %%rdx, %d(%%rbp)", off + 16);
-        emit_asm("movq %%rcx, %d(%%rbp)", off + 24);
-        emit_asm("movq %%r8,  %d(%%rbp)", off + 32);
-        emit_asm("movq %%r9,  %d(%%rbp)", off + 40);
-        emit_asm("movsd %%xmm0, %d(%%rbp)", off + 48);
-        emit_asm("movsd %%xmm1, %d(%%rbp)", off + 64);
-        emit_asm("movsd %%xmm2, %d(%%rbp)", off + 80);
-        emit_asm("movsd %%xmm3, %d(%%rbp)", off + 96);
-        emit_asm("movsd %%xmm4, %d(%%rbp)", off + 112);
-        emit_asm("movsd %%xmm5, %d(%%rbp)", off + 128);
-        emit_asm("movsd %%xmm6, %d(%%rbp)", off + 144);
-        emit_asm("movsd %%xmm7, %d(%%rbp)", off + 160);
+    // Pass 2: copy stack passed parameters (safe to clobber %rdi, %rsi, %rcx, %rax, %xmm0 now)
+    gp = is_mem_struct(fn->ty->return_ty) ? 1 : 0;
+    fp = 0;
+    int stack_off = 16;
+
+    for (Obj *p = fn->params; p; p = p->next) {
+        if (is_aggregate(p->ty)) {
+            int qwords = (p->ty->size + 7) / 8;
+            if (p->ty->size <= 16 && gp + qwords <= 6) {
+                gp += qwords;
+            } else {
+                int a = (p->ty->align > 8) ? p->ty->align : 8;
+                stack_off = align_to(stack_off, a);
+                emit_asm("leaq %d(%%rbp), %%rdi", p->offset);
+                emit_asm("leaq %d(%%rbp), %%rsi", stack_off);
+                emit_asm("movl $%d, %%ecx", p->ty->size);
+                emit_asm("rep movsb");
+                stack_off += align_to(p->ty->size, 8);
+            }
+        } else if (is_flonum(p->ty)) {
+            if (fp < 8) {
+                fp++;
+            } else {
+                if (p->ty->kind == TY_FLOAT) {
+                    emit_asm("movss %d(%%rbp), %%xmm0", stack_off);
+                    emit_asm("movss %%xmm0, %d(%%rbp)", p->offset);
+                } else {
+                    emit_asm("movsd %d(%%rbp), %%xmm0", stack_off);
+                    emit_asm("movsd %%xmm0, %d(%%rbp)", p->offset);
+                }
+                stack_off += 8;
+            }
+        } else {
+            if (gp < 6) {
+                gp++;
+            } else {
+                emit_asm("movq %d(%%rbp), %%rax", stack_off);
+                if (p->ty->size == 1)
+                    emit_asm("movb %%al, %d(%%rbp)", p->offset);
+                else if (p->ty->size == 2)
+                    emit_asm("movw %%ax, %d(%%rbp)", p->offset);
+                else if (p->ty->size == 4)
+                    emit_asm("movl %%eax, %d(%%rbp)", p->offset);
+                else
+                    emit_asm("movq %%rax, %d(%%rbp)", p->offset);
+                stack_off += 8;
+            }
+        }
     }
 }
 
@@ -964,26 +1208,32 @@ static void allocate_registers(IRFunc *fn, bool enable_regalloc) {
                 intervals[id].start = i;
             if (i > intervals[id].end)
                 intervals[id].end = i;
-            if (is_flonum(ops[k].ty))
+            if (is_flonum(ops[k].ty) || is_aggregate(ops[k].ty))
                 intervals[id].is_float = true;
         }
     }
 
     // 3. Extend live intervals across backward jump loops
-    for (int i = 0; i < inst_count; i++) {
-        IRInst *in = insts[i];
-        if (in->op == IR_JMP || in->op == IR_JZ || in->op == IR_JNZ) {
-            const char *target = (in->op == IR_JMP) ? in->src1.label : in->src2.label;
-            for (int j = 0; j < i; j++) {
-                if (insts[j]->op == IR_LABEL && strcmp(insts[j]->src1.label, target) == 0) {
-                    for (int t = 0; t < cap; t++) {
-                        if (intervals[t].start != -1 &&
-                            intervals[t].start < j && intervals[t].end >= j &&
-                            intervals[t].end < i) {
-                            intervals[t].end = i;
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (int i = 0; i < inst_count; i++) {
+            IRInst *in = insts[i];
+            if (in->op == IR_JMP || in->op == IR_JZ || in->op == IR_JNZ) {
+                const char* target = (in->op == IR_JMP) ? in->src1.label : in->src2.label;
+                for (int j = 0; j < i; j++) {
+                    if (insts[j]->op == IR_LABEL && strcmp(insts[j]->src1.label, target) == 0) {
+                        for (int t = 0; t < cap; t++) {
+                            if (intervals[t].start != -1 &&
+                                intervals[t].start < j &&
+                                intervals[t].end >= j &&
+                                intervals[t].end < i) {
+
+                                changed = true;
+                            }
                         }
+                        break;
                     }
-                    break;
                 }
             }
         }
@@ -1045,13 +1295,16 @@ static void allocate_registers(IRFunc *fn, bool enable_regalloc) {
         }
     }
 
-    // 7. Re-compact stack slots so only spilled GP temps and float temps occupy stack space
+// 7. Re-compact stack slots with multi-qword sizing for aggregate temporaries
     active_temp_count = 0;
     for (int t = 0; t < cap; t++) {
-        if (intervals[t].start != -1 && temp_reg[t] == -1)
-            temp_slot_map[t] = active_temp_count++;
-        else
+        if (intervals[t].start != -1 && temp_reg[t] == -1) {
+            int qw = temp_qwords(t);
+            active_temp_count += qw;
+            temp_slot_map[t] = active_temp_count - 1;
+        } else {
             temp_slot_map[t] = -1;
+        }
     }
 
     free(insts);
@@ -1137,10 +1390,21 @@ void codegen_x86(Obj *globals, IRFunc *ir_list, FILE *output, const OptConfig *o
             if (callee_reg_used[r])
                 saved_count++;
         }
-        int saved_bytes = saved_count * 8;
+        saved_reg_bytes = saved_count * 8;
+
+        // Shift C local variables below the pushed callee-saved registers so they never overlap
+        if (saved_reg_bytes > 0) {
+            for (Obj *var = obj->locals; var; var = var->next)
+                var->offset -= saved_reg_bytes;
+        }
+
+        if (is_mem_struct(obj->ty->return_ty)) {
+            obj->stack_size += 8;
+            fn->sret_offset = -(saved_reg_bytes + obj->stack_size);
+        }
 
         int raw_frame = obj->stack_size + active_temp_count * 8;
-        int total_frame = align_to(raw_frame + saved_bytes, max_align) - saved_bytes;
+        int total_frame = align_to(raw_frame + saved_reg_bytes, max_align) - saved_reg_bytes;
         if (total_frame < 0) total_frame = 0;
 
         // Prologue
@@ -1155,7 +1419,7 @@ void codegen_x86(Obj *globals, IRFunc *ir_list, FILE *output, const OptConfig *o
         if (max_align > 16)
             emit_asm("andq $-%d, %%rsp", max_align);
 
-        store_incoming_params(obj);
+        store_incoming_params(fn);
 
         for (IRInst *in = fn->head; in; in = in->next)
             gen_ir_inst(in, pending_args, &pending_cap);
@@ -1163,7 +1427,7 @@ void codegen_x86(Obj *globals, IRFunc *ir_list, FILE *output, const OptConfig *o
         // Epilogue
         fprintf(out, ".L.return.%s:\n", obj->name);
         if (max_align > 16) {
-            emit_asm("leaq -%d(%%rbp), %%rsp", saved_bytes);
+            emit_asm("leaq -%d(%%rbp), %%rsp", saved_reg_bytes);
         } else if (total_frame > 0) {
             emit_asm("addq $%d, %%rsp", total_frame);
         }
@@ -1176,11 +1440,15 @@ void codegen_x86(Obj *globals, IRFunc *ir_list, FILE *output, const OptConfig *o
 
         free(temp_slot_map);
         temp_slot_map = NULL;
+        free(temp_ty);
+        temp_ty = NULL;
         free(direct_local_var);
         direct_local_var = NULL;
         free(temp_reg);
         temp_reg = NULL;
         free(direct_call_fn);
         direct_call_fn = NULL;
+        free(is_struct_buf);
+        is_struct_buf = NULL;
     }
 }

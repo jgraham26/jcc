@@ -152,6 +152,9 @@ typedef enum {
     ND_VA_START, // __builtin_va_start(ap, last)
     ND_VA_COPY,  // __builtin_va_copy(dest, src)
     ND_VA_ARG,   // __builtin_va_arg(ap, type)
+    ND_BSWAP16,
+    ND_BSWAP32,
+    ND_BSWAP64,
 } NodeKind;
 
 struct Node {

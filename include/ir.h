@@ -54,6 +54,9 @@ typedef enum {
 
     IR_VA_START, // src1 = ap (ptr to 24-byte struct), src2 = &va_area (ptr to 176-byte save area)
     IR_VA_ARG,   // dst = extracted value, src1 = ap (ptr to 24-byte struct), dst.ty = target type
+    IR_BSWAP16,
+    IR_BSWAP32,
+    IR_BSWAP64,
 } IROp;
 
 typedef enum {
@@ -82,6 +85,7 @@ struct IRInst {
     Operand src1;
     Operand src2;
     int aux;            // Argument index (IR_ARG), arg count (IR_CALL), or byte size (IR_MEMCPY)
+    Type *ret_ty;
     IRInst *next;
     IRInst *prev;
 };
@@ -93,6 +97,7 @@ struct IRFunc {
     IRInst *tail;
     int temp_count;
     int label_count;
+    int sret_offset;
     IRFunc *next;
 };
 
