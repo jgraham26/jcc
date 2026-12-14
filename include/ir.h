@@ -1,6 +1,7 @@
 #pragma once
 
 #include "parser.h"
+#include "opt.h"
 
 typedef enum {
     // Data movement & constants
@@ -97,4 +98,4 @@ struct IRFunc {
 
 IRFunc *ast_to_tac(Obj *globals);
 void dump_tac(IRFunc *ir_list);
-void optimize_tac(IRFunc *ir_list);
+void optimize_tac(IRFunc *ir_list, const OptConfig *opt);

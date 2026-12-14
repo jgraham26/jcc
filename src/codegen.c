@@ -7,6 +7,7 @@
 
 #include "parser.h"
 #include "ir.h"
+#include "opt.h"
 
 #define NUM_ALLOC_REGS 10
 #define FIRST_CALLEE_SAVED 5
@@ -75,7 +76,7 @@ static bool is_flonum(Type *ty) {
     return ty && (ty->kind == TY_FLOAT || ty->kind == TY_DOUBLE || ty->kind == TY_LDOUBLE);
 }
 
-static void build_temp_slot_map(IRFunc *fn) {
+static void build_temp_slot_map(IRFunc *fn, bool enable_direct_memory) {
     int cap = fn->temp_count > 0 ? fn->temp_count : 1;
     temp_slot_map = malloc(cap * sizeof(int));
     direct_local_var = calloc(cap, sizeof(Obj *));
@@ -87,7 +88,7 @@ static void build_temp_slot_map(IRFunc *fn) {
 
     // 1. Record candidate direct local addresses and direct function addresses
     for (IRInst *in = fn->head; in; in = in->next) {
-        if (in->op == IR_ADDR_LOCAL && in->dst.kind == OP_TEMP) {
+        if (enable_direct_memory && in->op == IR_ADDR_LOCAL && in->dst.kind == OP_TEMP) {
             if (in->src1.var->align <= 16)
                 direct_local_var[in->dst.temp_id] = in->src1.var;
         } else if (in->op == IR_ADDR_GLOBAL && in->dst.kind == OP_TEMP &&
@@ -127,7 +128,6 @@ static void build_temp_slot_map(IRFunc *fn) {
         }
 
         if (in->op == IR_CALL) {
-            // src1 is the call target; keep direct_call_fn[src1] eligible
             if (in->src1.kind == OP_TEMP) {
                 direct_local_var[in->src1.temp_id] = NULL;
                 if (!direct_call_fn[in->src1.temp_id])
@@ -138,7 +138,6 @@ static void build_temp_slot_map(IRFunc *fn) {
             continue;
         }
 
-        // Any other use (e.g., passing function pointer as an argument) needs real address
         Operand ops[3] = { in->dst, in->src1, in->src2 };
         for (int i = 0; i < 3; i++) {
             if (ops[i].kind == OP_TEMP) {
@@ -916,12 +915,16 @@ static int cmp_interval_start(const void *a, const void *b) {
     return ((const LiveInterval *)a)->start - ((const LiveInterval *)b)->start;
 }
 
-static void allocate_registers(IRFunc *fn) {
+static void allocate_registers(IRFunc *fn, bool enable_regalloc) {
     int cap = fn->temp_count > 0 ? fn->temp_count : 1;
     temp_reg = malloc(cap * sizeof(int));
     for (int i = 0; i < cap; i++)
         temp_reg[i] = -1;
     memset(callee_reg_used, 0, sizeof(callee_reg_used));
+
+    // When -fno-regalloc (or -O0/-O1) is active, leave all temps spilled to stack slots
+    if (!enable_regalloc)
+        return;
 
     // 1. Number all instructions and record label positions
     int inst_count = 0;
@@ -966,8 +969,7 @@ static void allocate_registers(IRFunc *fn) {
         }
     }
 
-    // 3. Extend live intervals only for temporaries defined BEFORE the loop header (start < j)
-    //    and used inside the loop body (end >= j).
+    // 3. Extend live intervals across backward jump loops
     for (int i = 0; i < inst_count; i++) {
         IRInst *in = insts[i];
         if (in->op == IR_JMP || in->op == IR_JZ || in->op == IR_JNZ) {
@@ -987,7 +989,7 @@ static void allocate_registers(IRFunc *fn) {
         }
     }
 
-    // 4. Mark intervals that strictly cross an IR_CALL
+    // 4. Mark intervals that strictly cross a call or clobbering pseudo-op
     for (int i = 0; i < inst_count; i++) {
         IROp op = insts[i]->op;
         if (op == IR_CALL || op == IR_MEMZERO || op == IR_MEMCPY ||
@@ -1018,13 +1020,11 @@ static void allocate_registers(IRFunc *fn) {
     for (int i = 0; i < n_intervals; i++) {
         LiveInterval iv = active_list[i];
 
-        // Expire finished intervals
         for (int r = 0; r < NUM_ALLOC_REGS; r++) {
             if (reg_end[r] != -1 && reg_end[r] < iv.start)
                 reg_end[r] = -1;
         }
 
-        // Choose first free register (callee-saved only if crossing a call or scratch full)
         int chosen = -1;
         if (!iv.crosses_call) {
             for (int r = 0; r < FIRST_CALLEE_SAVED; r++) {
@@ -1043,7 +1043,6 @@ static void allocate_registers(IRFunc *fn) {
             if (chosen >= FIRST_CALLEE_SAVED)
                 callee_reg_used[chosen] = true;
         }
-        // Otherwise temp_reg[iv.temp_id] stays -1 (spilled to stack slot)
     }
 
     // 7. Re-compact stack slots so only spilled GP temps and float temps occupy stack space
@@ -1101,8 +1100,10 @@ static void emit_data(Obj *globals) {
     }
 }
 
-void codegen_x86(Obj *globals, IRFunc *ir_list, FILE *output) {
+void codegen_x86(Obj *globals, IRFunc *ir_list, FILE *output, const OptConfig *opt) {
     out = output;
+    bool enable_direct_mem = opt ? opt->direct_memory : false;
+    bool enable_regalloc   = opt ? opt->reg_alloc : false;
 
     // 1. Emit global variables (.data / .bss)
     emit_data(globals);
@@ -1116,8 +1117,8 @@ void codegen_x86(Obj *globals, IRFunc *ir_list, FILE *output) {
         cur_fn = fn;
         Obj *obj = fn->fn_obj;
 
-        build_temp_slot_map(fn);
-        allocate_registers(fn);
+        build_temp_slot_map(fn, enable_direct_mem);
+        allocate_registers(fn, enable_regalloc);
 
         const char* fn_sym = obj_symbol(obj);
 
@@ -1131,7 +1132,6 @@ void codegen_x86(Obj *globals, IRFunc *ir_list, FILE *output) {
                 max_align = var->align;
         }
 
-        // Save used callee-saved registers
         int saved_count = 0;
         for (int r = FIRST_CALLEE_SAVED; r < NUM_ALLOC_REGS; r++) {
             if (callee_reg_used[r])
@@ -1139,7 +1139,6 @@ void codegen_x86(Obj *globals, IRFunc *ir_list, FILE *output) {
         }
         int saved_bytes = saved_count * 8;
 
-        // Ensure (%rsp + saved_bytes + total_frame) stays aligned to max_align
         int raw_frame = obj->stack_size + active_temp_count * 8;
         int total_frame = align_to(raw_frame + saved_bytes, max_align) - saved_bytes;
         if (total_frame < 0) total_frame = 0;

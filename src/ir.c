@@ -5,6 +5,7 @@
 
 #include "parser.h"
 #include "ir.h"
+#include "opt.h"
 
 static IRFunc *cur_ir_fn;
 static Type *ptr_type;
@@ -974,106 +975,117 @@ static bool local_cse(IRFunc *fn) {
     return changed;
 }
 
-void optimize_tac(IRFunc *ir_list) {
+void optimize_tac(IRFunc *ir_list, const OptConfig *opt) {
+    if (!opt)
+        return;
+
     for (IRFunc *fn = ir_list; fn; fn = fn->next) {
         bool changed = true;
 
         while (changed) {
             changed = false;
 
-            // Pass 1: Eliminate no-op casts (same-size int/ptr or identical float casts -> IR_MOV)
-            for (IRInst *in = fn->head; in; in = in->next) {
-                if (in->op == IR_CAST && is_noop_cast(in->dst.ty, in->src1.ty)) {
-                    in->op = IR_MOV;
-                    changed = true;
-                }
-            }
-
-            // Pass 2: Copy & constant propagation within basic blocks
-            Operand *val_map = calloc(fn->temp_count + 1, sizeof(Operand));
-
-            for (IRInst *in = fn->head; in; in = in->next) {
-                if (in->op == IR_LABEL || in->op == IR_CALL) {
-                    memset(val_map, 0, (fn->temp_count + 1) * sizeof(Operand));
-                    continue;
-                }
-
-                if (in->src1.kind == OP_TEMP && val_map[in->src1.temp_id].kind != OP_NONE) {
-                    in->src1 = val_map[in->src1.temp_id];
-                    changed = true;
-                }
-                if (in->src2.kind == OP_TEMP && val_map[in->src2.temp_id].kind != OP_NONE) {
-                    in->src2 = val_map[in->src2.temp_id];
-                    changed = true;
-                }
-
-                if (in->dst.kind == OP_TEMP) {
-                    if (in->op == IR_MOV || in->op == IR_IMM || in->op == IR_FIMM) {
-                        val_map[in->dst.temp_id] = in->src1;
-                    } else {
-                        val_map[in->dst.temp_id].kind = OP_NONE;
+            // Pass 1 & 2: No-op cast elimination + basic-block copy & constant propagation
+            if (opt->copy_propagation) {
+                for (IRInst *in = fn->head; in; in = in->next) {
+                    if (in->op == IR_CAST && is_noop_cast(in->dst.ty, in->src1.ty)) {
+                        in->op = IR_MOV;
+                        changed = true;
                     }
                 }
+
+                Operand *val_map = calloc(fn->temp_count + 1, sizeof(Operand));
+
+                for (IRInst *in = fn->head; in; in = in->next) {
+                    if (in->op == IR_LABEL || in->op == IR_CALL) {
+                        memset(val_map, 0, (fn->temp_count + 1) * sizeof(Operand));
+                        continue;
+                    }
+
+                    if (in->src1.kind == OP_TEMP && val_map[in->src1.temp_id].kind != OP_NONE) {
+                        in->src1 = val_map[in->src1.temp_id];
+                        changed = true;
+                    }
+                    if (in->src2.kind == OP_TEMP && val_map[in->src2.temp_id].kind != OP_NONE) {
+                        in->src2 = val_map[in->src2.temp_id];
+                        changed = true;
+                    }
+
+                    if (in->dst.kind == OP_TEMP) {
+                        if (in->op == IR_MOV || in->op == IR_IMM || in->op == IR_FIMM) {
+                            val_map[in->dst.temp_id] = in->src1;
+                        } else {
+                            val_map[in->dst.temp_id].kind = OP_NONE;
+                        }
+                    }
+                }
+                free(val_map);
             }
-            free(val_map);
 
             // Pass 3: Store-to-load forwarding for non-escaped local variables
-            if (forward_local_stores(fn))
+            if (opt->forward_stores && forward_local_stores(fn)) {
                 changed = true;
+            }
 
             // Pass 4: Local Common Subexpression Elimination (CSE)
-            if (local_cse(fn))
+            if (opt->cse && local_cse(fn)) {
                 changed = true;
+            }
 
             // Pass 5: Constant folding on binary ops with two immediate operands
-            for (IRInst *in = fn->head; in; in = in->next) {
-                if (in->src1.kind == OP_IMM && in->src2.kind == OP_IMM) {
-                    int64_t a = in->src1.ival, b = in->src2.ival, res = 0;
-                    bool folded = true;
-                    switch (in->op) {
-                    case IR_ADD: res = a + b; break;
-                    case IR_SUB: res = a - b; break;
-                    case IR_MUL: res = a * b; break;
-                    case IR_DIV: if (b != 0) res = a / b; else folded = false; break;
-                    case IR_MOD: if (b != 0) res = a % b; else folded = false; break;
-                    case IR_EQ:  res = (a == b); break;
-                    case IR_NE:  res = (a != b); break;
-                    case IR_LT:  res = (a < b);  break;
-                    case IR_LE:  res = (a <= b); break;
-                    default:     folded = false; break;
-                    }
-                    if (folded) {
-                        in->op = IR_IMM;
-                        in->src1 = op_imm(res, in->dst.ty);
-                        in->src2 = op_none();
-                        changed = true;
+            if (opt->fold_constants) {
+                for (IRInst *in = fn->head; in; in = in->next) {
+                    if (in->src1.kind == OP_IMM && in->src2.kind == OP_IMM) {
+                        int64_t a = in->src1.ival, b = in->src2.ival, res = 0;
+                        bool folded = true;
+                        switch (in->op) {
+                        case IR_ADD: res = a + b; break;
+                        case IR_SUB: res = a - b; break;
+                        case IR_MUL: res = a * b; break;
+                        case IR_DIV: if (b != 0) res = a / b; else folded = false; break;
+                        case IR_MOD: if (b != 0) res = a % b; else folded = false; break;
+                        case IR_EQ:  res = (a == b); break;
+                        case IR_NE:  res = (a != b); break;
+                        case IR_LT:  res = (a < b);  break;
+                        case IR_LE:  res = (a <= b); break;
+                        default:     folded = false; break;
+                        }
+                        if (folded) {
+                            in->op = IR_IMM;
+                            in->src1 = op_imm(res, in->dst.ty);
+                            in->src2 = op_none();
+                            changed = true;
+                        }
                     }
                 }
             }
 
             // Pass 6: Remove `memzero X` when immediately overwritten by a full store
-            if (eliminate_redundant_memzero(fn))
+            if (opt->elim_memzero && eliminate_redundant_memzero(fn)) {
                 changed = true;
+            }
 
             // Pass 7: Dead Code Elimination (remove pure instructions whose dst is never read)
-            int *use_count = calloc(fn->temp_count + 1, sizeof(int));
-            for (IRInst *in = fn->head; in; in = in->next) {
-                if (in->src1.kind == OP_TEMP) use_count[in->src1.temp_id]++;
-                if (in->src2.kind == OP_TEMP) use_count[in->src2.temp_id]++;
-                if (in->dst.kind == OP_TEMP && in->op == IR_MEMCPY)
-                    use_count[in->dst.temp_id]++;
-            }
-
-            for (IRInst *in = fn->head, *next; in; in = next) {
-                next = in->next;
-                if (!has_side_effects(in->op) &&
-                    in->dst.kind == OP_TEMP &&
-                    use_count[in->dst.temp_id] == 0) {
-                    remove_inst(fn, in);
-                    changed = true;
+            if (opt->dce) {
+                int *use_count = calloc(fn->temp_count + 1, sizeof(int));
+                for (IRInst *in = fn->head; in; in = in->next) {
+                    if (in->src1.kind == OP_TEMP) use_count[in->src1.temp_id]++;
+                    if (in->src2.kind == OP_TEMP) use_count[in->src2.temp_id]++;
+                    if (in->dst.kind == OP_TEMP && in->op == IR_MEMCPY)
+                        use_count[in->dst.temp_id]++;
                 }
+
+                for (IRInst *in = fn->head, *next; in; in = next) {
+                    next = in->next;
+                    if (!has_side_effects(in->op) &&
+                        in->dst.kind == OP_TEMP &&
+                        use_count[in->dst.temp_id] == 0) {
+                        remove_inst(fn, in);
+                        changed = true;
+                    }
+                }
+                free(use_count);
             }
-            free(use_count);
 
             // Pass 8: Remove duplicate consecutive returns
             for (IRInst *in = fn->head, *next; in; in = next) {
