@@ -1,3 +1,4 @@
+#include <stdbool.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <assert.h>
@@ -1291,6 +1292,39 @@ static int exact_log2_u64(int64_t val, int max_bits) {
     return (shift < max_bits) ? shift : -1;
 }
 
+// Find the first non-label instruction at or after `lbl` in `fn`.
+static IRInst *find_label_target(IRFunc *fn, const char *lbl) {
+    if (!lbl)
+        return NULL;
+    for (IRInst *in = fn->head; in; in = in->next) {
+        if (in->op == IR_LABEL && in->src1.kind == OP_LABEL &&
+            strcmp(in->src1.label, lbl) == 0) {
+            IRInst *cur = in->next;
+            while (cur && cur->op == IR_LABEL)
+                cur = cur->next;
+            return cur;
+        }
+    }
+    return NULL;
+}
+
+// Return true if any IR_JMP, IR_JZ, or IR_JNZ in `fn` targets `lbl`.
+static bool is_label_referenced(IRFunc *fn, const char *lbl) {
+    if (!lbl)
+        return false;
+    for (IRInst *in = fn->head; in; in = in->next) {
+        if (in->op == IR_JMP && in->src1.kind == OP_LABEL &&
+            in->src1.label && strcmp(in->src1.label, lbl) == 0) {
+            return true;
+        }
+        if ((in->op == IR_JZ || in->op == IR_JNZ) && in->src2.kind == OP_LABEL &&
+            in->src2.label && strcmp(in->src2.label, lbl) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void optimize_tac(IRFunc *ir_list, const OptConfig *opt) {
     if (!opt)
         return;
@@ -1451,6 +1485,22 @@ void optimize_tac(IRFunc *ir_list, const OptConfig *opt) {
                             }
                         }
                     }
+
+                    if ((in->op == IR_JZ || in->op == IR_JNZ) &&
+                    (in->src1.kind == OP_IMM || in->src1.kind == OP_FIMM)) {
+                        bool is_nonzero = (in->src1.kind == OP_IMM) ? (in->src1.ival != 0) : (in->src1.fval != 0.0);
+                        bool take_branch = (in->op == IR_JNZ) ? is_nonzero : !is_nonzero;
+
+                        if (take_branch) {
+                            in->op = IR_JMP;
+                            in->src1 = in->src2;
+                            in->src2 = op_none();
+                        } else {
+                            remove_inst(fn, in);
+                        }
+                        changed = true;
+                        continue;
+                    }
                 }
             }
 
@@ -1482,12 +1532,58 @@ void optimize_tac(IRFunc *ir_list, const OptConfig *opt) {
             }
 
             // Pass 8: Remove duplicate consecutive returns
-            for (IRInst *in = fn->head, *next; in; in = next) {
-                next = in->next;
-                if (in->op == IR_RET && next && next->op == IR_RET) {
-                    remove_inst(fn, next);
+            for (IRInst *in = fn->head; in; ) {
+                IRInst *next = in->next;
+                if (in->op == IR_JMP && next && next->op == IR_LABEL &&
+                    in->src1.kind == OP_LABEL && next->src1.kind == OP_LABEL &&
+                    strcmp(in->src1.label, next->src1.label) == 0) {
+                    remove_inst(fn, in);
                     changed = true;
                 }
+                in = next;
+            }
+
+            // Pass 9: Dead-code elimination after unconditional control transfer (JMP / RET)
+            for (IRInst *in = fn->head; in; in = in->next) {
+                if (in->op == IR_JMP || in->op == IR_RET) {
+                    IRInst *cur = in->next;
+                    while (cur && cur->op != IR_LABEL) {
+                        IRInst *next = cur->next;
+                        remove_inst(fn, cur);
+                        changed = true;
+                        cur = next;
+                    }
+                }
+            }
+
+            // Pass 10: Jump threading (jmp/jz/jnz .L1 where .L1: ... jmp .L2 -> .L2)
+            for (IRInst *in = fn->head; in; in = in->next) {
+                Operand *target_op = NULL;
+                if (in->op == IR_JMP && in->src1.kind == OP_LABEL) {
+                    target_op = &in->src1;
+                } else if ((in->op == IR_JZ || in->op == IR_JNZ) && in->src2.kind == OP_LABEL) {
+                    target_op = &in->src2;
+                }
+                if (!target_op)
+                    continue;
+
+                IRInst *dest = find_label_target(fn, target_op->label);
+                if (dest && dest->op == IR_JMP && dest->src1.kind == OP_LABEL &&
+                    strcmp(dest->src1.label, target_op->label) != 0) {
+                    target_op->label = dest->src1.label;
+                    changed = true;
+                }
+            }
+
+            // Pass 11: Dead-label removal (merge blocks split only by unused labels)
+            for (IRInst *in = fn->head; in; ) {
+                IRInst *next = in->next;
+                if (in->op == IR_LABEL && in->src1.kind == OP_LABEL &&
+                    !is_label_referenced(fn, in->src1.label)) {
+                    remove_inst(fn, in);
+                    changed = true;
+                }
+                in = next;
             }
         }
     }

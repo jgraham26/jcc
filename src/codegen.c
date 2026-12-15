@@ -457,7 +457,7 @@ static bool match_addr_mode(Operand addr_op, IRInst *use_inst, AddrMode *out) {
                 return true;
             }
         }
-        
+
         // Subcase 1b: `def->src1` is `base0 + disp0` (e.g., nested struct member in->dst.ty)
         Operand *base0 = NULL;
         int64_t disp0 = 0;
@@ -775,6 +775,10 @@ static IRInst *gen_ir_inst(IRInst *in, Operand *pending_args, int *pending_arg_c
         return in;
 
     case IR_JMP:
+        if (in->next && in->next->op == IR_LABEL &&
+        strcmp(in->src1.label, in->next->src1.label) == 0) {
+            return in;
+        }
         emit_asm("jmp %s", in->src1.label);
         return in;
 
@@ -1429,7 +1433,8 @@ for (int i = 0; i < in->aux; i++) {
                 load_op_gpr(in->src1, "%rax", "%eax");
             }
         }
-        emit_asm("jmp .L.return.%s", cur_fn->fn_obj->name);
+        if (in->next != NULL)
+            emit_asm("jmp .L.return.%s", cur_fn->fn_obj->name);
         return in;
 
 
