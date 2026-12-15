@@ -259,8 +259,8 @@ static Operand emit_bitfield_write(Node *node) {
     }
 
     // Read-modify-write the underlying storage unit
-    Operand existing = emit_load(addr, mem->ty);
-    if (mem->ty->size < 4) {
+    Operand existing = emit_load(addr, stor_ty);
+    if (stor_ty->size < 4) {
         Operand ext_prom = new_temp(work_ty);
         emit(IR_CAST, ext_prom, existing, op_none());
         existing = ext_prom;
@@ -273,8 +273,8 @@ static Operand emit_bitfield_write(Node *node) {
     emit(IR_BITOR, merged, cleared, positioned);
 
     Operand to_store = merged;
-    if (mem->ty->size < 4) {
-        to_store = new_temp(mem->ty);
+    if (stor_ty->size < 4) {
+        to_store = new_temp(stor_ty);
         emit(IR_CAST, to_store, merged, op_none());
     }
     emit_store(addr, to_store, stor_ty);
@@ -790,6 +790,8 @@ static bool has_side_effects(IROp op) {
     case IR_RET:
     case IR_VA_START:
     case IR_VA_ARG:
+    case IR_DIV:
+    case IR_MOD:
         return true;
     default:
         return false;
@@ -799,9 +801,11 @@ static bool has_side_effects(IROp op) {
 // Treat integer-to-integer and pointer-to-integer casts of identical byte size as no-ops
 static bool is_noop_cast(Type *dst, Type *src) {
     if (!dst || !src) return dst == src;
+    if ((dst->kind == TY_BOOL) != (src->kind == TY_BOOL))
+        return false;
     bool dst_int_or_ptr = (dst->kind != TY_FLOAT && dst->kind != TY_DOUBLE && dst->kind != TY_LDOUBLE);
     bool src_int_or_ptr = (src->kind != TY_FLOAT && src->kind != TY_DOUBLE && src->kind != TY_LDOUBLE);
-    if (dst_int_or_ptr && src_int_or_ptr && dst->size == src->size && !(dst->kind == TY_BOOL && src->kind == TY_BOOL))
+    if (dst_int_or_ptr && src_int_or_ptr && dst->size == src->size)
         return true;
     return dst->kind == src->kind && dst->size == src->size;
 }
@@ -847,6 +851,15 @@ static int get_var_idx(Obj **vars, int *var_count, int max_vars, Obj *v) {
         return (*var_count)++;
     }
     return -1;
+}
+
+static bool same_value_repr(Type *a, Type *b) {
+    if (!a || !b) return a == b;
+    bool a_fp = (a->kind == TY_FLOAT || a->kind == TY_DOUBLE || a->kind == TY_LDOUBLE);
+    bool b_fp = (b->kind == TY_FLOAT || b->kind == TY_DOUBLE || b->kind == TY_LDOUBLE);
+    if (a_fp != b_fp) return false;
+    return a->size == b->size && a->is_unsigned == b->is_unsigned &&
+           (a->kind == TY_BOOL) == (b->kind == TY_BOOL);
 }
 
 static bool forward_local_stores(IRFunc *fn) {
@@ -897,7 +910,7 @@ static bool forward_local_stores(IRFunc *fn) {
     Operand *slot_val = calloc(max_vars, sizeof(Operand));
 
     for (IRInst *cur = fn->head; cur; cur = cur->next) {
-        if (cur->op == IR_LABEL || cur->op == IR_CALL) {
+        if (cur->op == IR_LABEL || cur->op == IR_JMP || cur->op == IR_JZ || cur->op == IR_JNZ || cur->op == IR_CALL) {
             memset(slot_val, 0, max_vars * sizeof(Operand));
             continue;
         }
@@ -905,7 +918,7 @@ static bool forward_local_stores(IRFunc *fn) {
         if (cur->op == IR_STORE && cur->src1.kind == OP_TEMP) {
             Obj *v = get_local_obj(fn, cur->src1.temp_id);
             int idx = get_var_idx(vars, &var_count, max_vars, v);
-            if (idx >= 0 && !escaped[idx] && cur->src2.ty && cur->src2.ty->size == v->ty->size) {
+            if (idx >= 0 && !escaped[idx] && same_value_repr(cur->src2.ty, v->ty)) {
                 slot_val[idx] = cur->src2;
             } else {
                 // Unknown pointer write may clobber escaped locals
@@ -916,7 +929,7 @@ static bool forward_local_stores(IRFunc *fn) {
             Obj *v = get_local_obj(fn, cur->src1.temp_id);
             int idx = get_var_idx(vars, &var_count, max_vars, v);
             if (idx >= 0 && !escaped[idx]) {
-                if (slot_val[idx].kind != OP_NONE) {
+                if (slot_val[idx].kind != OP_NONE && same_value_repr(slot_val[idx].ty, cur->dst.ty)) {
                     cur->op = IR_MOV;
                     cur->src1 = slot_val[idx];
                     changed = true;
@@ -1005,13 +1018,216 @@ static bool local_cse(IRFunc *fn) {
     return changed;
 }
 
+static bool is_promotable_scalar(Type *ty) {
+    if (!ty) return false;
+    if (ty->kind == TY_STRUCT || ty->kind == TY_UNION ||
+        ty->kind == TY_ARRAY  || ty->kind == TY_FUNC || ty->kind == TY_VOID)
+        return false;
+    if (ty->kind == TY_FLOAT || ty->kind == TY_DOUBLE || ty->kind == TY_LDOUBLE)
+        return false;
+    return ty->size <= 8;
+}
+
+static bool is_param_obj(IRFunc *fn, Obj *v) {
+    for (Obj *p = fn->fn_obj->params; p; p = p->next) {
+        if (p == v)
+            return true;
+    }
+    return false;
+}
+
+static bool promote_locals_to_temps(IRFunc *fn) {
+    int max_vars = 256;
+    Obj **vars = calloc(max_vars, sizeof(Obj *));
+    bool *disqualified = calloc(max_vars, sizeof(bool));
+    int var_count = 0;
+
+    // 1. Collect all local Obj* referenced via IR_ADDR_LOCAL or IR_MEMZERO
+    for (IRInst *in = fn->head; in; in = in->next) {
+        if (in->op == IR_ADDR_LOCAL) {
+            Obj *v = in->src1.var;
+            int idx = get_var_idx(vars, &var_count, max_vars, v);
+            if (idx >= 0) {
+                if (!is_promotable_scalar(v->ty) || v->align > 16 || v == fn->fn_obj->va_area)
+                    disqualified[idx] = true;
+            }
+        } else if (in->op == IR_MEMZERO) {
+            int idx = get_var_idx(vars, &var_count, max_vars, in->src1.var);
+            if (idx >= 0)
+                disqualified[idx] = true;
+        }
+    }
+
+    if (var_count == 0) {
+        free(vars);
+        free(disqualified);
+        return false;
+    }
+
+    // 2. Escape & width check: disqualify if address is used outside full-width load/store
+    for (IRInst *in = fn->head; in; in = in->next) {
+        if (in->op == IR_ADDR_LOCAL || in->op == IR_MEMZERO)
+            continue;
+
+        Obj *v1 = (in->src1.kind == OP_TEMP) ? get_local_obj(fn, in->src1.temp_id) : NULL;
+        Obj *v2 = (in->src2.kind == OP_TEMP) ? get_local_obj(fn, in->src2.temp_id) : NULL;
+        Obj *vd = (in->dst.kind == OP_TEMP)  ? get_local_obj(fn, in->dst.temp_id)  : NULL;
+
+        if (in->op == IR_LOAD && v1) {
+            int idx1 = get_var_idx(vars, &var_count, max_vars, v1);
+            if (idx1 >= 0 && (!in->dst.ty || in->dst.ty->size != v1->ty->size))
+                disqualified[idx1] = true;
+        } else if (in->op == IR_STORE && v1) {
+            int idx1 = get_var_idx(vars, &var_count, max_vars, v1);
+            if (idx1 >= 0 && (!in->src2.ty || in->src2.ty->size != v1->ty->size))
+                disqualified[idx1] = true;
+            if (v2) {
+                int idx2 = get_var_idx(vars, &var_count, max_vars, v2);
+                if (idx2 >= 0) disqualified[idx2] = true;
+            }
+        } else {
+            if (v1) {
+                int idx1 = get_var_idx(vars, &var_count, max_vars, v1);
+                if (idx1 >= 0) disqualified[idx1] = true;
+            }
+            if (v2) {
+                int idx2 = get_var_idx(vars, &var_count, max_vars, v2);
+                if (idx2 >= 0) disqualified[idx2] = true;
+            }
+        }
+
+        if (vd) {
+            int idxd = get_var_idx(vars, &var_count, max_vars, vd);
+            if (idxd >= 0) disqualified[idxd] = true;
+        }
+    }
+
+    // 3. Allocate a virtual temp for each promotable local
+    int *var_temp = malloc(var_count * sizeof(int));
+    int promoted_count = 0;
+    for (int i = 0; i < var_count; i++) {
+        if (!disqualified[i]) {
+            var_temp[i] = fn->temp_count++;
+            promoted_count++;
+        } else {
+            var_temp[i] = -1;
+        }
+    }
+
+    if (promoted_count == 0) {
+        free(vars);
+        free(disqualified);
+        free(var_temp);
+        return false;
+    }
+
+    // 4. Insert entry initialization at the head of fn so every promoted temp is defined
+    //    on all paths (from stack slot if parameter, or 0 otherwise).
+    IRInst *orig_head = fn->head;
+    IRInst *entry_head = NULL;
+    IRInst *entry_tail = NULL;
+
+    for (int i = 0; i < var_count; i++) {
+        if (var_temp[i] == -1)
+            continue;
+        Obj *v = vars[i];
+        Operand dst_op = { .kind = OP_TEMP, .ty = v->ty, .temp_id = var_temp[i] };
+
+        if (is_param_obj(fn, v)) {
+            Operand addr_op = { .kind = OP_TEMP, .ty = ptr_type, .temp_id = fn->temp_count++ };
+
+            IRInst *a_inst = calloc(1, sizeof(IRInst));
+            a_inst->op = IR_ADDR_LOCAL;
+            a_inst->dst = addr_op;
+            a_inst->src1 = op_var(v);
+
+            IRInst *l_inst = calloc(1, sizeof(IRInst));
+            l_inst->op = IR_LOAD;
+            l_inst->dst = dst_op;
+            l_inst->src1 = addr_op;
+
+            a_inst->next = l_inst;
+            l_inst->prev = a_inst;
+
+            if (!entry_head) {
+                entry_head = a_inst;
+                entry_tail = l_inst;
+            } else {
+                entry_tail->next = a_inst;
+                a_inst->prev = entry_tail;
+                entry_tail = l_inst;
+            }
+        } else {
+            IRInst *z_inst = calloc(1, sizeof(IRInst));
+            z_inst->op = IR_IMM;
+            z_inst->dst = dst_op;
+            z_inst->src1 = op_imm(0, v->ty);
+
+            if (!entry_head) {
+                entry_head = entry_tail = z_inst;
+            } else {
+                entry_tail->next = z_inst;
+                z_inst->prev = entry_tail;
+                entry_tail = z_inst;
+            }
+        }
+    }
+
+    if (entry_tail) {
+        entry_tail->next = orig_head;
+        if (orig_head)
+            orig_head->prev = entry_tail;
+        else
+            fn->tail = entry_tail;
+        fn->head = entry_head;
+    }
+
+    // 5. Rewrite IR_LOAD and IR_STORE of promoted locals into IR_MOV / IR_CAST
+    for (IRInst *in = orig_head; in; in = in->next) {
+        if (in->op == IR_LOAD && in->src1.kind == OP_TEMP) {
+            Obj *v = get_local_obj(fn, in->src1.temp_id);
+            int idx = get_var_idx(vars, &var_count, max_vars, v);
+            if (idx >= 0 && var_temp[idx] != -1) {
+                Operand src_op = { .kind = OP_TEMP, .ty = v->ty, .temp_id = var_temp[idx] };
+                bool need_cast = (in->dst.ty &&
+                                  (in->dst.ty->is_unsigned != v->ty->is_unsigned ||
+                                   (in->dst.ty->kind == TY_BOOL) != (v->ty->kind == TY_BOOL)));
+                in->op = need_cast ? IR_CAST : IR_MOV;
+                in->src1 = src_op;
+                in->src2 = op_none();
+            }
+        } else if (in->op == IR_STORE && in->src1.kind == OP_TEMP) {
+            Obj *v = get_local_obj(fn, in->src1.temp_id);
+            int idx = get_var_idx(vars, &var_count, max_vars, v);
+            if (idx >= 0 && var_temp[idx] != -1) {
+                Operand dst_op = { .kind = OP_TEMP, .ty = v->ty, .temp_id = var_temp[idx] };
+                bool need_cast = (in->src2.ty &&
+                                  (in->src2.ty->is_unsigned != v->ty->is_unsigned ||
+                                   (in->src2.ty->kind == TY_BOOL) != (v->ty->kind == TY_BOOL)));
+                in->op = need_cast ? IR_CAST : IR_MOV;
+                in->dst = dst_op;
+                in->src1 = in->src2;
+                in->src2 = op_none();
+            }
+        }
+    }
+
+    free(vars);
+    free(disqualified);
+    free(var_temp);
+    return true;
+}
+
 void optimize_tac(IRFunc *ir_list, const OptConfig *opt) {
     if (!opt)
         return;
 
     for (IRFunc *fn = ir_list; fn; fn = fn->next) {
-        bool changed = true;
+        if (opt->reg_alloc && opt->forward_stores) {
+            promote_locals_to_temps(fn);
+        }
 
+        bool changed = true;
         while (changed) {
             changed = false;
 
@@ -1033,14 +1249,23 @@ void optimize_tac(IRFunc *ir_list, const OptConfig *opt) {
                     }
 
                     if (in->src1.kind == OP_TEMP && val_map[in->src1.temp_id].kind != OP_NONE) {
-                        in->src1 = val_map[in->src1.temp_id];
-                        changed = true;
+                        Operand repl = val_map[in->src1.temp_id];
+                        if (same_value_repr(in->src1.ty, repl.ty)) {
+                            Type *orig_ty = in->src1.ty;
+                            in->src1 = repl;
+                            if (orig_ty) in->src1.ty = orig_ty;
+                            changed = true;
+                        }
                     }
                     if (in->src2.kind == OP_TEMP && val_map[in->src2.temp_id].kind != OP_NONE) {
-                        in->src2 = val_map[in->src2.temp_id];
-                        changed = true;
+                        Operand repl = val_map[in->src2.temp_id];
+                        if (same_value_repr(in->src2.ty, repl.ty)) {
+                            Type *orig_ty = in->src2.ty;
+                            in->src2 = repl;
+                            if (orig_ty) in->src2.ty = orig_ty;
+                            changed = true;
+                        }
                     }
-
                     if (in->dst.kind == OP_TEMP) {
                         if (in->op == IR_MOV || in->op == IR_IMM || in->op == IR_FIMM) {
                             val_map[in->dst.temp_id] = in->src1;

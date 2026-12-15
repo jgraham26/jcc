@@ -410,6 +410,60 @@ static const char *obj_symbol(Obj *obj) {
     return obj->asm_name ? obj->asm_name : obj->name;
 }
 
+// Classify whether an eightbyte [byte_start, byte_end) of an aggregate is SSE-only (float/double).
+// Returns false for INTEGER (or NO_CLASS if empty).
+static bool classify_eightbyte_sse(Type *ty, int byte_start, int byte_end, bool *has_field) {
+    if (!ty || byte_start >= byte_end)
+        return true;
+
+    if (ty->kind == TY_FLOAT || ty->kind == TY_DOUBLE) {
+        *has_field = true;
+        return true;
+    }
+    if (ty->kind == TY_ARRAY) {
+        int elem_sz = ty->base->size;
+        if (elem_sz == 0) return true;
+        int first = byte_start / elem_sz;
+        int last  = (byte_end - 1) / elem_sz;
+        if (last >= ty->array_len) last = ty->array_len - 1;
+        for (int i = first; i <= last; i++) {
+            int sub_start = byte_start - i * elem_sz;
+            int sub_end   = byte_end - i * elem_sz;
+            if (sub_start < 0) sub_start = 0;
+            if (sub_end > elem_sz) sub_end = elem_sz;
+            if (!classify_eightbyte_sse(ty->base, sub_start, sub_end, has_field))
+                return false;
+        }
+        return true;
+    }
+    if (ty->kind == TY_STRUCT || ty->kind == TY_UNION) {
+        for (Member *m = ty->members; m; m = m->next) {
+            if (m->is_bitfield && m->bit_width == 0)
+                continue;
+            int m_start = m->offset;
+            int m_end   = m->offset + m->ty->size;
+            if (m_end <= byte_start || m_start >= byte_end)
+                continue;
+            int sub_start = (byte_start > m_start) ? (byte_start - m_start) : 0;
+            int sub_end   = (byte_end < m_end) ? (byte_end - m_start) : m->ty->size;
+            if (!classify_eightbyte_sse(m->ty, sub_start, sub_end, has_field))
+                return false;
+        }
+        return true;
+    }
+
+    *has_field = true;
+    return false;
+}
+
+static bool eightbyte_is_sse(Type *ty, int qw_idx) {
+    bool has_field = false;
+    int start = qw_idx * 8;
+    int end   = start + 8;
+    if (end > ty->size) end = ty->size;
+    return classify_eightbyte_sse(ty, start, end, &has_field) && has_field;
+}
+
 static void gen_ir_inst(IRInst *in, Operand *pending_args, int *pending_arg_cap) {
     cur_ir_op = in->op;
     switch (in->op) {
@@ -754,13 +808,20 @@ static void gen_ir_inst(IRInst *in, Operand *pending_args, int *pending_arg_cap)
         int reg_fp_start[64] = {0};
         int stack_arg_off[64] = {0};
 
-        for (int i = 0; i < in->aux; i++) {
+for (int i = 0; i < in->aux; i++) {
             Type *aty = pending_args[i].ty;
             if (is_aggregate(aty)) {
                 int qwords = (aty->size + 7) / 8;
-                if (aty->size <= 16 && gp + qwords <= 6) {
+                int need_gp = 0, need_fp = 0;
+                for (int q = 0; q < qwords; q++) {
+                    if (eightbyte_is_sse(aty, q)) need_fp++;
+                    else need_gp++;
+                }
+                if (aty->size <= 16 && gp + need_gp <= 6 && fp + need_fp <= 8) {
                     reg_gp_start[i] = gp;
-                    gp += qwords;
+                    reg_fp_start[i] = fp;
+                    gp += need_gp;
+                    fp += need_fp;
                 } else {
                     on_stack[i] = true;
                     int a = (aty->align > 8) ? aty->align : 8;
@@ -844,8 +905,21 @@ static void gen_ir_inst(IRInst *in, Operand *pending_args, int *pending_arg_cap)
             Type *aty = pending_args[i].ty;
             if (is_aggregate(aty)) {
                 int qwords = (aty->size + 7) / 8;
-                for (int q = qwords - 1; q >= 0; q--)
-                    emit_asm("popq %s", argreg64[reg_gp_start[i] + q]);
+                int g_idx = reg_gp_start[i];
+                int f_idx = reg_fp_start[i];
+                int g_slots[2], f_slots[2];
+                for (int q = 0; q < qwords; q++) {
+                    if (eightbyte_is_sse(aty, q)) f_slots[q] = f_idx++;
+                    else g_slots[q] = g_idx++;
+                }
+                for (int q = qwords - 1; q >= 0; q--) {
+                    if (eightbyte_is_sse(aty, q)) {
+                        emit_asm("movsd (%%rsp), %%xmm%d", f_slots[q]);
+                        emit_asm("addq $8, %%rsp");
+                    } else {
+                        emit_asm("popq %s", argreg64[g_slots[q]]);
+                    }
+                }
             } else if (is_flonum(aty)) {
                 emit_asm("movsd (%%rsp), %%xmm%d", reg_fp_start[i]);
                 emit_asm("addq $8, %%rsp");
@@ -880,9 +954,14 @@ static void gen_ir_inst(IRInst *in, Operand *pending_args, int *pending_arg_cap)
                 // Callee already copied the struct into temp_offset(dst)(%rbp)
             } else if (is_aggregate(ret_ty)) {
                 int off = temp_offset(in->dst.temp_id);
-                emit_asm("movq %%rax, %d(%%rbp)", off);
-                if (ret_ty->size > 8)
-                    emit_asm("movq %%rdx, %d(%%rbp)", off + 8);
+                int g_ret = 0, f_ret = 0;
+                int qwords = (ret_ty->size + 7) / 8;
+                for (int q = 0; q < qwords; q++) {
+                if (eightbyte_is_sse(ret_ty, q))
+                    emit_asm("movsd %%xmm%d, %d(%%rbp)", f_ret++, off + q * 8);
+                else
+                    emit_asm("movq %s, %d(%%rbp)", (g_ret++ == 0) ? "%rax" : "%rdx", off + q * 8);
+                }
             } else if (is_flonum(in->dst.ty)) {
                 store_temp_xmm(in->dst, 0);
             } else {
@@ -1074,12 +1153,21 @@ static void store_incoming_params(IRFunc *ir_fn) {
         gp = 1;
     }
 
-for (Obj *p = fn->params; p; p = p->next) {
+    for (Obj *p = fn->params; p; p = p->next) {
         if (is_aggregate(p->ty)) {
             int qwords = (p->ty->size + 7) / 8;
-            if (p->ty->size <= 16 && gp + qwords <= 6) {
-                for (int i = 0; i < qwords; i++)
-                    emit_asm("movq %s, %d(%%rbp)", argreg64[gp++], p->offset + i * 8);
+            int need_gp = 0, need_fp = 0;
+            for (int q = 0; q < qwords; q++) {
+                if (eightbyte_is_sse(p->ty, q)) need_fp++;
+                else need_gp++;
+            }
+            if (p->ty->size <= 16 && gp + need_gp <= 6 && fp + need_fp <= 8) {
+                for (int i = 0; i < qwords; i++) {
+                    if (eightbyte_is_sse(p->ty, i))
+                        emit_asm("movsd %%xmm%d, %d(%%rbp)", fp++, p->offset + i * 8);
+                    else
+                        emit_asm("movq %s, %d(%%rbp)", argreg64[gp++], p->offset + i * 8);
+                }
             }
         } else if (is_flonum(p->ty)) {
             if (fp < 8) {
@@ -1228,7 +1316,7 @@ static void allocate_registers(IRFunc *fn, bool enable_regalloc) {
                                 intervals[t].start < j &&
                                 intervals[t].end >= j &&
                                 intervals[t].end < i) {
-
+                                intervals[t].end = i;
                                 changed = true;
                             }
                         }
@@ -1330,7 +1418,7 @@ static void emit_data(Obj *globals) {
                 fprintf(out, "  .data\n");
 
             fprintf(out, "  .align %d\n", align);
-            fprintf(out, "%s:\n", var->name);
+            fprintf(out, "%s:\n", sym);
 
             Relocation *rel = var->rel;
             int pos = 0;

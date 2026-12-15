@@ -1,5 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
-
+#include <stdint.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1664,6 +1664,9 @@ static Node *stmt(Token **rest, Token *tok) {
         Node *node = new_node(ND_SWITCH, tok);
         tok = skip(tok->next, "(");
         node->cond = expr(&tok, tok);
+        add_type(node->cond);
+        if (is_integer(node->cond->ty) && node->cond->ty->size < 4)
+            node->cond = new_cast(node->cond, ty_int);
         tok = skip(tok, ")");
 
         Node *sw = current_switch;
@@ -2501,8 +2504,18 @@ static int64_t eval(Node *node) {
     case ND_NOT:    return !eval(node->lhs);
     case ND_LOGAND: return eval(node->lhs) && eval(node->rhs);
     case ND_LOGOR:  return eval(node->lhs) || eval(node->rhs);
-    case ND_CAST:   return eval(node->lhs);
     case ND_NUM:    return node->val;
+    case ND_CAST: {
+        int64_t val = eval(node->lhs);
+        if (is_integer(node->ty)) {
+            switch (node->ty->size) {
+            case 1: return node->ty->is_unsigned ? (int64_t)(uint8_t)(val) : (int64_t)(int8_t)(val);
+            case 2: return node->ty->is_unsigned ? (int64_t)(uint16_t)(val) : (int64_t)(int16_t)(val);
+            case 4: return node->ty->is_unsigned ? (int64_t)(uint32_t)(val) : (int64_t)(int32_t)(val);
+            }
+        }
+        return val;
+    }
     default:
         error_tok(node->tok, "not a compile-time constant expression");
         return 0;
@@ -2532,7 +2545,7 @@ static void create_param_lvars(Type *param) {
     if (param) {
         create_param_lvars(param->next);
         if (!param->name)
-            error_tok(param->name, "parameter name omitted");
+            error_tok(param->name_pos, "parameter name omitted");
         new_lvar(get_ident(param->name), param);
     }
 }
