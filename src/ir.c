@@ -95,6 +95,7 @@ static void emit_jnz(Operand cond, const char *label) {
 
 static Operand gen_expr(Node *node);
 static void gen_stmt(Node *node);
+static void gen_cond(Node *node, const char *true_lbl, const char *false_lbl);
 
 static Operand gen_addr(Node *node) {
     switch (node->kind) {
@@ -292,6 +293,74 @@ static Operand emit_bitfield_write(Node *node) {
     return masked_val;
 }
 
+// Evaluate `node` in a boolean control-flow context:
+// - If `true_lbl` is non-NULL, jump to `true_lbl` when truthy (and fall through when falsy).
+// - If `false_lbl` is non-NULL, jump to `false_lbl` when falsy (and fall through when truthy).
+// Exactly one of `true_lbl` or `false_lbl` is non-NULL at every call site.
+static void gen_cond(Node *node, const char *true_lbl, const char *false_lbl) {
+    switch (node->kind) {
+    case ND_LOGAND: {
+        if (false_lbl) {
+            // Fall through on true: if either side is false, jump straight to false_lbl
+            gen_cond(node->lhs, NULL, false_lbl);
+            gen_cond(node->rhs, NULL, false_lbl);
+        } else {
+            // Jump to true_lbl on true: if lhs is false, skip rhs and fall through
+            char *skip_lbl = new_ir_label("and_skip");
+            gen_cond(node->lhs, NULL, skip_lbl);
+            gen_cond(node->rhs, true_lbl, NULL);
+            emit_label(skip_lbl);
+        }
+        return;
+    }
+
+    case ND_LOGOR: {
+        if (true_lbl) {
+            // Fall through on false: if either side is true, jump straight to true_lbl
+            gen_cond(node->lhs, true_lbl, NULL);
+            gen_cond(node->rhs, true_lbl, NULL);
+        } else {
+            // Jump to false_lbl on false: if lhs is true, skip rhs and fall through
+            char *skip_lbl = new_ir_label("or_skip");
+            gen_cond(node->lhs, skip_lbl, NULL);
+            gen_cond(node->rhs, NULL, false_lbl);
+            emit_label(skip_lbl);
+        }
+        return;
+    }
+
+    case ND_NOT:
+        // Swap target sense without emitting IR_NOT
+        gen_cond(node->lhs, false_lbl, true_lbl);
+        return;
+
+    case ND_COMMA:
+        gen_expr(node->lhs);
+        gen_cond(node->rhs, true_lbl, false_lbl);
+        return;
+
+    case ND_CAST:
+        // Stripping redundant casts to _Bool or scalar integer/pointer preserves truthiness
+        if (node->ty && node->lhs->ty &&
+            node->ty->kind != TY_FLOAT && node->ty->kind != TY_DOUBLE && node->ty->kind != TY_LDOUBLE &&
+            node->lhs->ty->kind != TY_FLOAT && node->lhs->ty->kind != TY_DOUBLE && node->lhs->ty->kind != TY_LDOUBLE) {
+            gen_cond(node->lhs, true_lbl, false_lbl);
+            return;
+        }
+        break;
+
+    default:
+        break;
+    }
+
+    // Fallback: evaluate expression and branch on zero / non-zero
+    Operand val = gen_expr(node);
+    if (false_lbl)
+        emit_jz(val, false_lbl);
+    else
+        emit_jnz(val, true_lbl);
+}
+
 static Operand gen_expr(Node *node) {
     switch (node->kind) {
     case ND_NULL_EXPR:
@@ -364,11 +433,7 @@ static Operand gen_expr(Node *node) {
         char *end_lbl   = new_ir_label("and_end");
         Operand res     = new_temp(ty_int);
 
-        Operand lhs = gen_expr(node->lhs);
-        emit_jz(lhs, false_lbl);
-
-        Operand rhs = gen_expr(node->rhs);
-        emit_jz(rhs, false_lbl);
+        gen_cond(node, NULL, false_lbl);
 
         emit(IR_IMM, res, op_imm(1, ty_int), op_none());
         emit_jmp(end_lbl);
@@ -386,11 +451,7 @@ static Operand gen_expr(Node *node) {
         char *end_lbl  = new_ir_label("or_end");
         Operand res    = new_temp(ty_int);
 
-        Operand lhs = gen_expr(node->lhs);
-        emit_jnz(lhs, true_lbl);
-
-        Operand rhs = gen_expr(node->rhs);
-        emit_jnz(rhs, true_lbl);
+        gen_cond(node, true_lbl, NULL);
 
         emit(IR_IMM, res, op_imm(0, ty_int), op_none());
         emit_jmp(end_lbl);
@@ -408,8 +469,7 @@ static Operand gen_expr(Node *node) {
         char *end_lbl  = new_ir_label("cond_end");
         Operand res    = (node->ty->kind == TY_VOID) ? op_none() : new_temp(node->ty);
 
-        Operand cond = gen_expr(node->cond);
-        emit_jz(cond, else_lbl);
+        gen_cond(node->cond, NULL, else_lbl);
 
         Operand then_val = gen_expr(node->then);
         if (res.kind != OP_NONE)
@@ -424,7 +484,6 @@ static Operand gen_expr(Node *node) {
         emit_label(end_lbl);
         return res;
     }
-
     // Function call: fn(arg0, arg1, ...)
     case ND_FUNCALL: {
         // Evaluate all arguments first into temporaries so nested calls don't clobber args
@@ -544,8 +603,7 @@ static void gen_stmt(Node *node) {
         char *else_lbl = new_ir_label("if_else");
         char *end_lbl  = new_ir_label("if_end");
 
-        Operand cond = gen_expr(node->cond);
-        emit_jz(cond, node->els ? else_lbl : end_lbl);
+        gen_cond(node->cond, NULL, node->els ? else_lbl : end_lbl);
 
         gen_stmt(node->then);
         if (node->els) {
@@ -565,8 +623,7 @@ static void gen_stmt(Node *node) {
 
         emit_label(begin_lbl);
         if (node->cond) {
-            Operand cond = gen_expr(node->cond);
-            emit_jz(cond, node->brk_label);
+            gen_cond(node->cond, NULL, node->brk_label);
         }
 
         gen_stmt(node->then);
@@ -587,8 +644,7 @@ static void gen_stmt(Node *node) {
         gen_stmt(node->then);
 
         emit_label(node->cont_label);
-        Operand cond = gen_expr(node->cond);
-        emit_jnz(cond, begin_lbl);
+        gen_cond(node->cond, begin_lbl, NULL);
 
         emit_label(node->brk_label);
         return;
