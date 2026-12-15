@@ -340,10 +340,10 @@ static void gen_cond(Node *node, const char *true_lbl, const char *false_lbl) {
         return;
 
     case ND_CAST:
-        // Stripping redundant casts to _Bool or scalar integer/pointer preserves truthiness
         if (node->ty && node->lhs->ty &&
             node->ty->kind != TY_FLOAT && node->ty->kind != TY_DOUBLE && node->ty->kind != TY_LDOUBLE &&
-            node->lhs->ty->kind != TY_FLOAT && node->lhs->ty->kind != TY_DOUBLE && node->lhs->ty->kind != TY_LDOUBLE) {
+            node->lhs->ty->kind != TY_FLOAT && node->lhs->ty->kind != TY_DOUBLE && node->lhs->ty->kind != TY_LDOUBLE &&
+            (node->ty->kind == TY_BOOL || node->ty->size >= node->lhs->ty->size)) {
             gen_cond(node->lhs, true_lbl, false_lbl);
             return;
         }

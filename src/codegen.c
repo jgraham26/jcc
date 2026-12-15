@@ -1,4 +1,5 @@
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <assert.h>
@@ -51,6 +52,7 @@ static Obj **direct_call_fn;
 static int active_temp_count;
 static int saved_reg_bytes;
 static bool *is_struct_buf;
+static IRInst **temp_def_inst;
 
 static int *temp_reg;                        // -1 if spilled to stack, else 0..9
 static bool callee_reg_used[NUM_ALLOC_REGS]; // Tracks which callee-saved regs need push/pop
@@ -65,6 +67,39 @@ typedef struct {
     bool is_float;
 } LiveInterval;
 
+typedef struct {
+    bool folded;
+    Operand *base;
+    bool has_index;
+    Operand *index;
+    int scale;      // 1, 2, 4, or 8
+    int64_t disp;
+    IRInst *def1;   // Outer address def (e.g., base + scaled_idx or base + disp)
+    IRInst *def2;   // Inner def if chained (e.g., index * scale or base + disp)
+    IRInst *def3;   // Third def if 3-step chain (e.g., (&s->arr)[i].field)
+} AddrMode;
+
+static bool is_valid_scale(int64_t s) {
+    return s == 1 || s == 2 || s == 4 || s == 8;
+}
+// Verify that `def` reaches `use` in the same basic block without redefining `t1` or `t2`.
+static bool inst_reaches_cleanly(IRInst *def, IRInst *use, int t1, int t2) {
+    if (!def || !use)
+        return false;
+    for (IRInst *cur = def->next; cur != use; cur = cur->next) {
+        if (!cur)
+            return false;
+        if (cur->op == IR_LABEL || cur->op == IR_JMP || cur->op == IR_JZ ||
+            cur->op == IR_JNZ || cur->op == IR_CALL)
+            return false;
+        if (cur->dst.kind == OP_TEMP) {
+            int d = cur->dst.temp_id;
+            if ((t1 >= 0 && d == t1) || (t2 >= 0 && d == t2))
+                return false;
+        }
+    }
+    return true;
+}
 
 static void emit_asm(const char *fmt, ...) {
     va_list ap;
@@ -102,6 +137,10 @@ static void record_temp_type(Operand op) {
         temp_ty[op.temp_id] = op.ty;
 }
 
+static bool is_imm32(int64_t val) {
+    return val >= INT32_MIN && val <= INT32_MAX;
+}
+
 static void build_temp_slot_map(IRFunc *fn, bool enable_direct_memory) {
     int cap = fn->temp_count > 0 ? fn->temp_count : 1;
     temp_slot_map = malloc(cap * sizeof(int));
@@ -110,12 +149,24 @@ static void build_temp_slot_map(IRFunc *fn, bool enable_direct_memory) {
     direct_local_var = calloc(cap, sizeof(Obj *));
     direct_call_fn = calloc(cap, sizeof(Obj *));
     is_struct_buf = calloc(cap, sizeof(bool));
+    temp_def_inst = calloc(cap, sizeof(IRInst *));
+    bool *multi_def = calloc(cap, sizeof(bool));
 
     for (int i = 0; i < cap; i++)
         temp_slot_map[i] = -1;
 
     // 1. Record candidate direct local addresses, direct call targets, and temp types
     for (IRInst *in = fn->head; in; in = in->next) {
+        if (in->dst.kind == OP_TEMP) {
+            int id = in->dst.temp_id;
+            if (multi_def[id] || temp_def_inst[id] != NULL) {
+                multi_def[id] = true;
+                temp_def_inst[id] = NULL;
+            } else {
+                temp_def_inst[id] = in;
+            }
+        }
+
         record_temp_type(in->dst);
         record_temp_type(in->src1);
         record_temp_type(in->src2);
@@ -147,8 +198,6 @@ static void build_temp_slot_map(IRFunc *fn, bool enable_direct_memory) {
                 if (!direct_local_var[in->src1.temp_id])
                     temp_use_count[in->src1.temp_id]++;
             }
-            if (in->dst.kind == OP_TEMP)
-                temp_use_count[in->dst.temp_id]++;
             continue;
         }
 
@@ -172,17 +221,21 @@ static void build_temp_slot_map(IRFunc *fn, bool enable_direct_memory) {
                 if (!direct_call_fn[in->src1.temp_id])
                     temp_use_count[in->src1.temp_id]++;
             }
-            if (in->dst.kind == OP_TEMP)
-                temp_use_count[in->dst.temp_id]++;
             continue;
         }
 
-        Operand ops[3] = { in->dst, in->src1, in->src2 };
-        for (int i = 0; i < 3; i++) {
-            if (ops[i].kind == OP_TEMP) {
-                direct_local_var[ops[i].temp_id] = NULL;
-                direct_call_fn[ops[i].temp_id] = NULL;
-                temp_use_count[ops[i].temp_id]++;
+        if (in->op == IR_MEMCPY && in->dst.kind == OP_TEMP) {
+            direct_local_var[in->dst.temp_id] = NULL;
+            direct_call_fn[in->dst.temp_id] = NULL;
+            temp_use_count[in->dst.temp_id]++;
+        }
+
+        Operand srcs[2] = { in->src1, in->src2 };
+        for (int i = 0; i < 2; i++) {
+            if (srcs[i].kind == OP_TEMP) {
+                direct_local_var[srcs[i].temp_id] = NULL;
+                direct_call_fn[srcs[i].temp_id] = NULL;
+                temp_use_count[srcs[i].temp_id]++;
             }
         }
     }
@@ -213,8 +266,7 @@ static void build_temp_slot_map(IRFunc *fn, bool enable_direct_memory) {
         }
     }
 
-    free(temp_use_count);
-    temp_use_count = NULL;
+    free(multi_def);
 }
 
 // Stack offset for virtual temporary tN (placed below C local variables)
@@ -227,7 +279,12 @@ static int temp_offset(int temp_id) {
 // Load an integer/pointer Operand into a 64-bit general-purpose register
 static void load_op_gpr(Operand op, const char *reg64, const char *reg32) {
     if (op.kind == OP_IMM) {
-        emit_asm("movabsq $%lld, %s", (long long)op.ival, reg64);
+        if (op.ival >= 0 && op.ival <= UINT32_MAX)
+            emit_asm("movl $%u, %s", (uint32_t)op.ival, reg32);
+        else if (is_imm32(op.ival))
+            emit_asm("movq $%lld, %s", (long long)op.ival, reg64);
+        else
+            emit_asm("movabsq $%lld, %s", (long long)op.ival, reg64);
         return;
     }
     if (op.kind == OP_FIMM) {
@@ -310,6 +367,195 @@ static void load_op_gpr(Operand op, const char *reg64, const char *reg32) {
     } else {
         emit_asm("movq %d(%%rbp), %s", off, reg64);
     }
+}
+
+// Check if `op` is a single-use temp defined as `index * scale` (scale in {1,2,4,8})
+// or `index << shift` (shift in {0,1,2,3}) on a 64-bit integer index.
+static bool match_scaled_index(Operand op, Operand **index_out, int *scale_out, IRInst **def_out) {
+    if (op.kind != OP_TEMP || !temp_def_inst || !temp_use_count)
+        return false;
+    if (temp_use_count[op.temp_id] != 1)
+        return false;
+
+    IRInst *def = temp_def_inst[op.temp_id];
+    if (!def || (def->src1.ty && def->src1.ty->size != 8))
+        return false;
+
+    int scale = 0;
+    if (def->op == IR_MUL && def->src2.kind == OP_IMM && is_valid_scale(def->src2.ival)) {
+        scale = (int)def->src2.ival;
+    } else if (def->op == IR_SHL && def->src2.kind == OP_IMM &&
+               def->src2.ival >= 0 && def->src2.ival <= 3) {
+        scale = 1 << (int)def->src2.ival;
+    } else {
+        return false;
+    }
+
+    *index_out = &def->src1;
+    *scale_out = scale;
+    *def_out   = def;
+    return true;
+}
+
+// Check if `op` is a single-use temp defined as `base + imm32` or `base - imm32`.
+static bool match_base_disp(Operand op, Operand **base_out, int64_t *disp_out, IRInst **def_out) {
+    if (op.kind != OP_TEMP || !temp_def_inst || !temp_use_count)
+        return false;
+    if (temp_use_count[op.temp_id] != 1)
+        return false;
+
+    IRInst *def = temp_def_inst[op.temp_id];
+    if (!def || (def->op != IR_ADD && def->op != IR_SUB))
+        return false;
+    if (def->src2.kind != OP_IMM || !is_imm32(def->src2.ival))
+        return false;
+    if (def->src1.ty && def->src1.ty->size != 8)
+        return false;
+
+    int64_t d = (def->op == IR_ADD) ? def->src2.ival : -def->src2.ival;
+    if (!is_imm32(d))
+        return false;
+
+    *base_out = &def->src1;
+    *disp_out = d;
+    *def_out  = def;
+    return true;
+}
+
+static bool match_addr_mode(Operand addr_op, IRInst *use_inst, AddrMode *out) {
+    memset(out, 0, sizeof(*out));
+    if (addr_op.kind != OP_TEMP || !temp_def_inst || !temp_use_count)
+        return false;
+    if (temp_use_count[addr_op.temp_id] != 1)
+        return false;
+
+    IRInst *def = temp_def_inst[addr_op.temp_id];
+    if (!def || (def->src1.ty && def->src1.ty->size != 8))
+        return false;
+
+    // Case 1: addr = base + imm32 or base - imm32
+    if ((def->op == IR_ADD || def->op == IR_SUB) &&
+        def->src2.kind == OP_IMM && is_imm32(def->src2.ival)) {
+        int64_t d = (def->op == IR_ADD) ? def->src2.ival : -def->src2.ival;
+        if (!is_imm32(d))
+            return false;
+
+        // Subcase 1a: `def->src1` is `base0 + index * scale` (e.g., arr[i].field)
+        AddrMode inner;
+        if (match_addr_mode(def->src1, def, &inner) && inner.has_index &&
+            !inner.def3 && is_imm32(d + inner.disp)) {
+            int t_base = (inner.base && inner.base->kind == OP_TEMP) ? inner.base->temp_id : -1;
+            int t_idx  = (inner.index && inner.index->kind == OP_TEMP) ? inner.index->temp_id : -1;
+            if (inst_reaches_cleanly(def, use_inst, t_base, t_idx) &&
+                inst_reaches_cleanly(inner.def1, use_inst, t_base, t_idx) &&
+                (!inner.def2 || inst_reaches_cleanly(inner.def2, use_inst, t_base, t_idx))) {
+                *out = inner;
+                out->disp = d + inner.disp;
+                out->def3 = inner.def2;
+                out->def2 = inner.def1;
+                out->def1 = def;
+                return true;
+            }
+        }
+        
+        // Subcase 1b: `def->src1` is `base0 + disp0` (e.g., nested struct member in->dst.ty)
+        Operand *base0 = NULL;
+        int64_t disp0 = 0;
+        IRInst *def0 = NULL;
+        if (match_base_disp(def->src1, &base0, &disp0, &def0) && is_imm32(d + disp0)) {
+            int t_base0 = (base0->kind == OP_TEMP) ? base0->temp_id : -1;
+            if (inst_reaches_cleanly(def0, use_inst, t_base0, -1) &&
+                inst_reaches_cleanly(def, use_inst, t_base0, -1)) {
+                out->folded = true;
+                out->base   = base0;
+                out->disp   = d + disp0;
+                out->def1   = def;
+                out->def2   = def0;
+                return true;
+            }
+        }
+
+        int t_base = (def->src1.kind == OP_TEMP) ? def->src1.temp_id : -1;
+        if (!inst_reaches_cleanly(def, use_inst, t_base, -1))
+            return false;
+
+        out->folded = true;
+        out->base   = &def->src1;
+        out->disp   = d;
+        out->def1   = def;
+        return true;
+    }
+    // Case 2: addr = base + (index * scale)  OR  (index * scale) + base
+    if (def->op == IR_ADD) {
+        Operand *base_cand = NULL;
+        Operand *idx_cand  = NULL;
+        int scale = 0;
+        IRInst *scale_def = NULL;
+
+        if (match_scaled_index(def->src2, &idx_cand, &scale, &scale_def)) {
+            base_cand = &def->src1;
+        } else if (match_scaled_index(def->src1, &idx_cand, &scale, &scale_def)) {
+            base_cand = &def->src2;
+        } else {
+            return false;
+        }
+
+        // Also check if `base_cand` is `base0 + disp32` (e.g., (&s->arr)[i])
+        Operand *final_base = base_cand;
+        int64_t disp = 0;
+        IRInst *disp_def = NULL;
+        match_base_disp(*base_cand, &final_base, &disp, &disp_def);
+
+        int t_base = (final_base->kind == OP_TEMP) ? final_base->temp_id : -1;
+        int t_idx  = (idx_cand->kind == OP_TEMP)   ? idx_cand->temp_id   : -1;
+
+        if (!inst_reaches_cleanly(def, use_inst, t_base, t_idx))
+            return false;
+        if (!inst_reaches_cleanly(scale_def, use_inst, t_base, t_idx))
+            return false;
+        if (disp_def && !inst_reaches_cleanly(disp_def, use_inst, t_base, t_idx))
+            return false;
+
+        out->folded    = true;
+        out->base      = final_base;
+        out->has_index = true;
+        out->index     = idx_cand;
+        out->scale     = scale;
+        out->disp      = disp;
+        out->def1      = def;
+        out->def2      = scale_def;
+        out->def3      = disp_def;
+        return true;
+    }
+
+    return false;
+}
+
+static void format_addr_mode(IRInst *use_inst, Operand addr_op,
+                             const char *base64, const char *base32,
+                             const char *idx64, const char *idx32,
+                             char *mem_out, size_t mem_sz) {
+    AddrMode am;
+    if (match_addr_mode(addr_op, use_inst, &am) && am.base) {
+        load_op_gpr(*am.base, base64, base32);
+        if (am.has_index && am.index) {
+            load_op_gpr(*am.index, idx64, idx32);
+            if (am.disp != 0)
+                snprintf(mem_out, mem_sz, "%lld(%s,%s,%d)",
+                         (long long)am.disp, base64, idx64, am.scale);
+            else
+                snprintf(mem_out, mem_sz, "(%s,%s,%d)",
+                         base64, idx64, am.scale);
+        } else {
+            if (am.disp != 0)
+                snprintf(mem_out, mem_sz, "%lld(%s)", (long long)am.disp, base64);
+            else
+                snprintf(mem_out, mem_sz, "(%s)", base64);
+        }
+        return;
+    }
+    load_op_gpr(addr_op, base64, base32);
+    snprintf(mem_out, mem_sz, "(%s)", base64);
 }
 
 static void store_temp_gpr(Operand dst, const char *reg64) {
@@ -482,6 +728,45 @@ static bool can_fuse_cmp_branch(IRInst *in) {
     return true;
 }
 
+static bool is_folded_addr_inst(IRInst *in) {
+    if (!in || in->dst.kind != OP_TEMP || !temp_use_count || temp_use_count[in->dst.temp_id] != 1)
+        return false;
+    if (in->op != IR_ADD && in->op != IR_SUB && in->op != IR_MUL && in->op != IR_SHL)
+        return false;
+
+    // Walk forward through single-use address chain to find the terminal IR_LOAD / IR_STORE
+    IRInst *cur = in;
+    int id = in->dst.temp_id;
+    while (cur) {
+        IRInst *next_use = NULL;
+        for (IRInst *scan = cur->next; scan; scan = scan->next) {
+            if ((scan->op == IR_LOAD || scan->op == IR_STORE) &&
+                scan->src1.kind == OP_TEMP && scan->src1.temp_id == id) {
+                AddrMode am;
+                if (!match_addr_mode(scan->src1, scan, &am))
+                    return false;
+                return (in == am.def1 || in == am.def2 || in == am.def3);
+            }
+            if ((scan->src1.kind == OP_TEMP && scan->src1.temp_id == id) ||
+                (scan->src2.kind == OP_TEMP && scan->src2.temp_id == id) ||
+                (scan->dst.kind  == OP_TEMP && scan->dst.temp_id  == id)) {
+                next_use = scan;
+                break;
+            }
+        }
+        if (!next_use)
+            return false;
+        if ((next_use->op == IR_ADD || next_use->op == IR_SUB) &&
+            next_use->dst.kind == OP_TEMP && temp_use_count[next_use->dst.temp_id] == 1) {
+            cur = next_use;
+            id = next_use->dst.temp_id;
+            continue;
+        }
+        return false;
+    }
+    return false;
+}
+
 static IRInst *gen_ir_inst(IRInst *in, Operand *pending_args, int *pending_arg_cap) {
     cur_ir_op = in->op;
     switch (in->op) {
@@ -506,7 +791,12 @@ static IRInst *gen_ir_inst(IRInst *in, Operand *pending_args, int *pending_arg_c
         return in;
 
     case IR_IMM:
-        emit_asm("movq $%lld, %%rax", (long long)in->src1.ival);
+        if (in->src1.ival >= 0 && in->src1.ival <= UINT32_MAX)
+            emit_asm("movl $%u, %%eax", (uint32_t)in->src1.ival);
+        else if (is_imm32(in->src1.ival))
+            emit_asm("movq $%lld, %%rax", (long long)in->src1.ival);
+        else
+            emit_asm("movabsq $%lld, %%rax", (long long)in->src1.ival);
         store_temp_gpr(in->dst, "%rax");
         return in;
 
@@ -591,24 +881,26 @@ static IRInst *gen_ir_inst(IRInst *in, Operand *pending_args, int *pending_arg_c
         }
 
         // General pointer dereference
-        load_op_gpr(in->src1, "%rax", "%eax");
+        char mem[64];
+        format_addr_mode(in, in->src1, "%rax", "%eax", "%rcx", "%ecx", mem, sizeof(mem));
+
         if (is_flonum(ty)) {
             if (ty->kind == TY_FLOAT)
-                emit_asm("movss (%%rax), %%xmm0");
+                emit_asm("movss %s, %%xmm0", mem);
             else
-                emit_asm("movsd (%%rax), %%xmm0");
+                emit_asm("movsd %s, %%xmm0", mem);
             store_temp_xmm(in->dst, 0);
             return in;
         }
         if (ty->size == 1)
-            emit_asm("%s (%%rax), %%eax", ty->is_unsigned ? "movzbl" : "movsbl");
+            emit_asm("%s %s, %%eax", ty->is_unsigned ? "movzbl" : "movsbl", mem);
         else if (ty->size == 2)
-            emit_asm("%s (%%rax), %%eax", ty->is_unsigned ? "movzwl" : "movswl");
+            emit_asm("%s %s, %%eax", ty->is_unsigned ? "movzwl" : "movswl", mem);
         else if (ty->size == 4)
-            emit_asm("%s (%%rax), %s", ty->is_unsigned ? "movl" : "movslq",
-                     ty->is_unsigned ? "%eax" : "%rax");
+            emit_asm("%s %s, %s", ty->is_unsigned ? "movl" : "movslq", mem,
+                  ty->is_unsigned ? "%eax" : "%rax");
         else
-            emit_asm("movq (%%rax), %%rax");
+            emit_asm("movq %s, %%rax", mem);
         store_temp_gpr(in->dst, "%rax");
         return in;
     }
@@ -651,24 +943,37 @@ static IRInst *gen_ir_inst(IRInst *in, Operand *pending_args, int *pending_arg_c
         }
 
         // General pointer store
-        load_op_gpr(in->src1, "%rdi", "%edi");
+        char mem[64];
+        format_addr_mode(in, in->src1, "%rdi", "%edi", "%rcx", "%ecx", mem, sizeof(mem));
+
         if (is_flonum(ty)) {
             load_op_xmm(in->src2, 0);
             if (ty->kind == TY_FLOAT)
-                emit_asm("movss %%xmm0, (%%rdi)");
+                emit_asm("movss %%xmm0, %s", mem);
             else
-                emit_asm("movsd %%xmm0, (%%rdi)");
+                emit_asm("movsd %%xmm0, %s", mem);
+            return in;
+        }
+        if (in->src2.kind == OP_IMM && is_imm32(in->src2.ival)) {
+            if (ty->size == 1)
+                emit_asm("movb $%lld, %s", (long long)(int8_t)in->src2.ival, mem);
+            else if (ty->size == 2)
+                emit_asm("movw $%lld, %s", (long long)(int16_t)in->src2.ival, mem);
+            else if (ty->size == 4)
+                emit_asm("movl $%lld, %s", (long long)(int32_t)in->src2.ival, mem);
+            else
+                emit_asm("movq $%lld, %s", (long long)in->src2.ival, mem);
             return in;
         }
         load_op_gpr(in->src2, "%rax", "%eax");
         if (ty->size == 1)
-            emit_asm("movb %%al, (%%rdi)");
+            emit_asm("movb %%al, %s", mem);
         else if (ty->size == 2)
-            emit_asm("movw %%ax, (%%rdi)");
+            emit_asm("movw %%ax, %s", mem);
         else if (ty->size == 4)
-            emit_asm("movl %%eax, (%%rdi)");
+            emit_asm("movl %%eax, %s", mem);
         else
-            emit_asm("movq %%rax, (%%rdi)");
+            emit_asm("movq %%rax, %s", mem);
         return in;
     }
 
@@ -725,6 +1030,8 @@ static IRInst *gen_ir_inst(IRInst *in, Operand *pending_args, int *pending_arg_c
     case IR_BITAND: case IR_BITOR: case IR_BITXOR:
     case IR_SHL: case IR_SHR:
     case IR_EQ: case IR_NE: case IR_LT: case IR_LE: {
+        if (is_folded_addr_inst(in)) return in;
+
         // Floating-point binary operations
         if (is_flonum(in->src1.ty)) {
             bool is_f32 = (in->src1.ty->kind == TY_FLOAT);
@@ -767,9 +1074,99 @@ static IRInst *gen_ir_inst(IRInst *in, Operand *pending_args, int *pending_arg_c
         // Integer & pointer binary operations
         bool is_64 = (in->src1.ty && in->src1.ty->size == 8);
         bool is_uns = (in->src1.ty && in->src1.ty->is_unsigned);
+        char sz_sfx = is_64 ? 'q' : 'l';
         const char *ax = is_64 ? "%rax" : "%eax";
         const char *di = is_64 ? "%rdi" : "%edi";
 
+
+        // Fast path A: src2 is an imm32
+        if (in->src2.kind == OP_IMM && (in->op == IR_SHL || in->op == IR_SHR || is_imm32(in->src2.ival))) {
+            int64_t imm = in->src2.ival;
+            load_op_gpr(in->src1, "%rax", "%eax");
+
+            switch (in->op) {
+            case IR_ADD:    emit_asm("add%c $%lld, %s", sz_sfx, (long long)imm, ax); break;
+            case IR_SUB:    emit_asm("sub%c $%lld, %s", sz_sfx, (long long)imm, ax); break;
+            case IR_MUL:    emit_asm("imul%c $%lld, %s", sz_sfx, (long long)imm, ax); break;
+            case IR_BITAND: emit_asm("and%c $%lld, %s", sz_sfx, (long long)imm, ax); break;
+            case IR_BITOR:  emit_asm("or%c $%lld, %s",  sz_sfx, (long long)imm, ax); break;
+            case IR_BITXOR: emit_asm("xor%c $%lld, %s", sz_sfx, (long long)imm, ax); break;
+            case IR_SHL:    emit_asm("shl%c $%d, %s", sz_sfx, (int)(imm & (is_64 ? 63 : 31)), ax); break;
+            case IR_SHR:    emit_asm("%s%c $%d, %s", is_uns ? "shr" : "sar", sz_sfx, (int)(imm & (is_64 ? 63 : 31)), ax); break;
+            case IR_EQ: case IR_NE: case IR_LT: case IR_LE:
+                emit_asm("cmp%c $%lld, %s", sz_sfx, (long long)imm, ax);
+                if (can_fuse_cmp_branch(in)) {
+                    IRInst *br = in->next;
+                    bool on_true = (br->op == IR_JNZ);
+                    const char *jcc = NULL;
+                    switch (in->op) {
+                    case IR_EQ: jcc = on_true ? "je"  : "jne"; break;
+                    case IR_NE: jcc = on_true ? "jne" : "je";  break;
+                    case IR_LT: jcc = on_true ? (is_uns ? "jb"  : "jl")  : (is_uns ? "jae" : "jge"); break;
+                    case IR_LE: jcc = on_true ? (is_uns ? "jbe" : "jle") : (is_uns ? "ja"  : "jg");  break;
+                    default: break;
+                    }
+                    emit_asm("%s %s", jcc, br->src2.label);
+                    return br;
+                }
+                if (in->op == IR_EQ)      emit_asm("sete %%al");
+                else if (in->op == IR_NE) emit_asm("setne %%al");
+                else if (in->op == IR_LT) emit_asm(is_uns ? "setb %%al" : "setl %%al");
+                else if (in->op == IR_LE) emit_asm(is_uns ? "setbe %%al" : "setle %%al");
+                emit_asm("movzbl %%al, %%eax");
+                break;
+            default:
+                goto general_binop;
+            }
+            store_temp_gpr(in->dst, "%rax");
+            return in;
+        }
+
+        // Fast path B: src1 is an imm32 (for commutative ops and comparisons like `3 <= x`)
+        if (in->src1.kind == OP_IMM && is_imm32(in->src1.ival)) {
+            int64_t imm = in->src1.ival;
+            if (in->op == IR_ADD || in->op == IR_BITAND || in->op == IR_BITOR || in->op == IR_BITXOR) {
+                load_op_gpr(in->src2, "%rax", "%eax");
+                switch (in->op) {
+                case IR_ADD:    emit_asm("add%c $%lld, %s", sz_sfx, (long long)imm, ax); break;
+                case IR_BITAND: emit_asm("and%c $%lld, %s", sz_sfx, (long long)imm, ax); break;
+                case IR_BITOR:  emit_asm("or%c $%lld, %s",  sz_sfx, (long long)imm, ax); break;
+                case IR_BITXOR: emit_asm("xor%c $%lld, %s", sz_sfx, (long long)imm, ax); break;
+                default: break;
+                }
+                store_temp_gpr(in->dst, "%rax");
+                return in;
+            }
+            if (in->op == IR_EQ || in->op == IR_NE || in->op == IR_LT || in->op == IR_LE) {
+                // `imm op src2` is equivalent to `src2 swapped_op imm`
+                load_op_gpr(in->src2, "%rax", "%eax");
+                emit_asm("cmp%c $%lld, %s", sz_sfx, (long long)imm, ax);
+                if (can_fuse_cmp_branch(in)) {
+                    IRInst *br = in->next;
+                    bool on_true = (br->op == IR_JNZ);
+                    const char *jcc = NULL;
+                    switch (in->op) {
+                    case IR_EQ: jcc = on_true ? "je"  : "jne"; break; // src2 == imm
+                    case IR_NE: jcc = on_true ? "jne" : "je";  break; // src2 != imm
+                    case IR_LT: jcc = on_true ? (is_uns ? "ja"  : "jg")  : (is_uns ? "jbe" : "jle"); break; // src2 > imm
+                    case IR_LE: jcc = on_true ? (is_uns ? "jae" : "jge") : (is_uns ? "jb"  : "jl");  break; // src2 >= imm
+                    default: break;
+                    }
+                    emit_asm("%s %s", jcc, br->src2.label);
+                    return br;
+                }
+                if (in->op == IR_EQ)      emit_asm("sete %%al");
+                else if (in->op == IR_NE) emit_asm("setne %%al");
+                else if (in->op == IR_LT) emit_asm(is_uns ? "seta %%al" : "setg %%al");
+                else if (in->op == IR_LE) emit_asm(is_uns ? "setae %%al" : "setge %%al");
+                emit_asm("movzbl %%al, %%eax");
+                store_temp_gpr(in->dst, "%rax");
+                return in;
+            }
+        }
+
+        
+general_binop:
         load_op_gpr(in->src1, "%rax", "%eax");
         load_op_gpr(in->src2, "%rdi", "%edi");
 
@@ -1331,10 +1728,11 @@ static void allocate_registers(IRFunc *fn, bool enable_regalloc) {
         }
 
         bool fused_cmp = can_fuse_cmp_branch(in);
+        bool folded_addr = is_folded_addr_inst(in);
 
         Operand ops[3] = { in->dst, in->src1, in->src2 };
         for (int k = 0; k < 3; k++) {
-            if (k == 0 && fused_cmp) continue;
+            if (k == 0 && (fused_cmp || folded_addr)) continue;
             if (ops[k].kind != OP_TEMP) continue;
             int id = ops[k].temp_id;
             if (direct_local_var[id] != NULL || direct_call_fn[id] != NULL) continue;
@@ -1344,6 +1742,28 @@ static void allocate_registers(IRFunc *fn, bool enable_regalloc) {
                 intervals[id].end = i;
             if (is_flonum(ops[k].ty) || is_aggregate(ops[k].ty))
                 intervals[id].is_float = true;
+        }
+
+        // If this IR_LOAD or IR_STORE folds an address expression, extend the
+        // underlying base and index temporaries' live intervals to instruction `i`.
+        if (in->op == IR_LOAD || in->op == IR_STORE) {
+            AddrMode am;
+            if (match_addr_mode(in->src1, in, &am)) {
+                if (am.base && am.base->kind == OP_TEMP) {
+                    int b_id = am.base->temp_id;
+                    if (!direct_local_var[b_id] && !direct_call_fn[b_id]) {
+                        if (intervals[b_id].start == -1) intervals[b_id].start = i;
+                        if (i > intervals[b_id].end)     intervals[b_id].end = i;
+                    }
+                }
+                if (am.has_index && am.index && am.index->kind == OP_TEMP) {
+                    int x_id = am.index->temp_id;
+                    if (!direct_local_var[x_id] && !direct_call_fn[x_id]) {
+                        if (intervals[x_id].start == -1) intervals[x_id].start = i;
+                        if (i > intervals[x_id].end)     intervals[x_id].end = i;
+                    }
+                }
+            }
         }
     }
 
@@ -1586,5 +2006,7 @@ void codegen_x86(Obj *globals, IRFunc *ir_list, FILE *output, const OptConfig *o
         is_struct_buf = NULL;
         free(temp_use_count);
         temp_use_count = NULL;
+        free(temp_def_inst);
+        temp_def_inst = NULL;
     }
 }
