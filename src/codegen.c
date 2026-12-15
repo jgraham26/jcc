@@ -44,6 +44,7 @@ static const char *alloc_reg8[NUM_ALLOC_REGS] = {
 
 
 static int *temp_slot_map;
+static int *temp_use_count;
 static Type **temp_ty;
 static Obj **direct_local_var; // Non-NULL if temp_id is an IR_ADDR_LOCAL used ONLY in LOAD/STORE
 static Obj **direct_call_fn;
@@ -104,10 +105,10 @@ static void record_temp_type(Operand op) {
 static void build_temp_slot_map(IRFunc *fn, bool enable_direct_memory) {
     int cap = fn->temp_count > 0 ? fn->temp_count : 1;
     temp_slot_map = malloc(cap * sizeof(int));
+    temp_use_count = calloc(cap, sizeof(int));
     temp_ty = calloc(cap, sizeof(Type *));
     direct_local_var = calloc(cap, sizeof(Obj *));
     direct_call_fn = calloc(cap, sizeof(Obj *));
-    int *use_count = calloc(cap, sizeof(int));
     is_struct_buf = calloc(cap, sizeof(bool));
 
     for (int i = 0; i < cap; i++)
@@ -144,10 +145,10 @@ static void build_temp_slot_map(IRFunc *fn, bool enable_direct_memory) {
             if (in->src1.kind == OP_TEMP) {
                 direct_call_fn[in->src1.temp_id] = NULL;
                 if (!direct_local_var[in->src1.temp_id])
-                    use_count[in->src1.temp_id]++;
+                    temp_use_count[in->src1.temp_id]++;
             }
             if (in->dst.kind == OP_TEMP)
-                use_count[in->dst.temp_id]++;
+                temp_use_count[in->dst.temp_id]++;
             continue;
         }
 
@@ -155,12 +156,12 @@ static void build_temp_slot_map(IRFunc *fn, bool enable_direct_memory) {
             if (in->src1.kind == OP_TEMP) {
                 direct_call_fn[in->src1.temp_id] = NULL;
                 if (!direct_local_var[in->src1.temp_id])
-                    use_count[in->src1.temp_id]++;
+                    temp_use_count[in->src1.temp_id]++;
             }
             if (in->src2.kind == OP_TEMP) {
                 direct_local_var[in->src2.temp_id] = NULL;
                 direct_call_fn[in->src2.temp_id] = NULL;
-                use_count[in->src2.temp_id]++;
+                temp_use_count[in->src2.temp_id]++;
             }
             continue;
         }
@@ -169,10 +170,10 @@ static void build_temp_slot_map(IRFunc *fn, bool enable_direct_memory) {
             if (in->src1.kind == OP_TEMP) {
                 direct_local_var[in->src1.temp_id] = NULL;
                 if (!direct_call_fn[in->src1.temp_id])
-                    use_count[in->src1.temp_id]++;
+                    temp_use_count[in->src1.temp_id]++;
             }
             if (in->dst.kind == OP_TEMP)
-                use_count[in->dst.temp_id]++;
+                temp_use_count[in->dst.temp_id]++;
             continue;
         }
 
@@ -181,7 +182,7 @@ static void build_temp_slot_map(IRFunc *fn, bool enable_direct_memory) {
             if (ops[i].kind == OP_TEMP) {
                 direct_local_var[ops[i].temp_id] = NULL;
                 direct_call_fn[ops[i].temp_id] = NULL;
-                use_count[ops[i].temp_id]++;
+                temp_use_count[ops[i].temp_id]++;
             }
         }
     }
@@ -203,7 +204,7 @@ static void build_temp_slot_map(IRFunc *fn, bool enable_direct_memory) {
             if (ops[i].kind == OP_TEMP) {
                 int id = ops[i].temp_id;
                 if (temp_slot_map[id] == -1 &&
-                    ((!direct_local_var[id] && !direct_call_fn[id]) || use_count[id] > 0)) {
+                    ((!direct_local_var[id] && !direct_call_fn[id]) || temp_use_count[id] > 0)) {
                     int qw = temp_qwords(id);
                     active_temp_count += qw;
                     temp_slot_map[id] = active_temp_count - 1;
@@ -212,7 +213,8 @@ static void build_temp_slot_map(IRFunc *fn, bool enable_direct_memory) {
         }
     }
 
-    free(use_count);
+    free(temp_use_count);
+    temp_use_count = NULL;
 }
 
 // Stack offset for virtual temporary tN (placed below C local variables)
@@ -464,38 +466,54 @@ static bool eightbyte_is_sse(Type *ty, int qw_idx) {
     return classify_eightbyte_sse(ty, start, end, &has_field) && has_field;
 }
 
-static void gen_ir_inst(IRInst *in, Operand *pending_args, int *pending_arg_cap) {
+static bool can_fuse_cmp_branch(IRInst *in) {
+    if (!in || !in->next || !temp_use_count)
+        return false;
+    if (in->op != IR_EQ && in->op != IR_NE && in->op != IR_LT && in->op != IR_LE)
+        return false;
+    if (in->next->op != IR_JZ && in->next->op != IR_JNZ)
+        return false;
+    if (in->dst.kind != OP_TEMP || temp_use_count[in->dst.temp_id] != 1)
+        return false;
+    if (in->next->src1.kind != OP_TEMP || in->next->src1.temp_id != in->dst.temp_id)
+        return false;
+    if (is_flonum(in->src1.ty) && (in->op == IR_EQ || in->op == IR_NE))
+        return false;
+    return true;
+}
+
+static IRInst *gen_ir_inst(IRInst *in, Operand *pending_args, int *pending_arg_cap) {
     cur_ir_op = in->op;
     switch (in->op) {
     case IR_LABEL:
         fprintf(out, "%s:\n", in->src1.label);
-        return;
+        return in;
 
     case IR_JMP:
         emit_asm("jmp %s", in->src1.label);
-        return;
+        return in;
 
     case IR_JZ:
         load_op_gpr(in->src1, "%rax", "%eax");
         emit_asm("cmpq $0, %%rax");
         emit_asm("je %s", in->src2.label);
-        return;
+        return in;
 
     case IR_JNZ:
         load_op_gpr(in->src1, "%rax", "%eax");
         emit_asm("cmpq $0, %%rax");
         emit_asm("jne %s", in->src2.label);
-        return;
+        return in;
 
     case IR_IMM:
         emit_asm("movq $%lld, %%rax", (long long)in->src1.ival);
         store_temp_gpr(in->dst, "%rax");
-        return;
+        return in;
 
     case IR_FIMM:
         load_op_xmm(in->src1, 0);
         store_temp_xmm(in->dst, 0);
-        return;
+        return in;
 
     case IR_MOV:
         if (is_flonum(in->dst.ty)) {
@@ -505,27 +523,27 @@ static void gen_ir_inst(IRInst *in, Operand *pending_args, int *pending_arg_cap)
             load_op_gpr(in->src1, "%rax", "%eax");
             store_temp_gpr(in->dst, "%rax");
         }
-        return;
+        return in;
 
     case IR_CAST:
         emit_cast(in->dst, in->src1);
-        return;
+        return in;
 
     case IR_ADDR_LOCAL:
         if (in->dst.kind == OP_TEMP && direct_local_var[in->dst.temp_id] != NULL)
-            return;
+            return in;
         emit_asm("leaq %d(%%rbp), %%rax", in->src1.var->offset);
         if (in->src1.var->align > 16) {
             emit_asm("addq $%d, %%rax", in->src1.var->align - 1);
             emit_asm("andq $-%d, %%rax", in->src1.var->align);
         }
         store_temp_gpr(in->dst, "%rax");
-        return;
+        return in;
 
     case IR_ADDR_GLOBAL: {
         // Direct calls emit `call func@PLT` directly without materializing an address
         if (in->dst.kind == OP_TEMP && direct_call_fn[in->dst.temp_id] != NULL)
-            return;
+            return in;
 
         Obj *var = in->src1.var;
         const char* sym = obj_symbol(var);
@@ -536,7 +554,7 @@ static void gen_ir_inst(IRInst *in, Operand *pending_args, int *pending_arg_cap)
             emit_asm("leaq %s(%%rip), %%rax", sym);
         }
         store_temp_gpr(in->dst, "%rax");
-        return;
+        return in;
     }
 
     case IR_LOAD: {
@@ -551,7 +569,7 @@ static void gen_ir_inst(IRInst *in, Operand *pending_args, int *pending_arg_cap)
                 else
                     emit_asm("movsd %d(%%rbp), %%xmm0", off);
                 store_temp_xmm(in->dst, 0);
-                return;
+                return in;
             }
             int dst_r = (in->dst.kind == OP_TEMP) ? temp_reg[in->dst.temp_id] : -1;
             const char *d64 = (dst_r >= 0) ? alloc_reg64[dst_r] : "%rax";
@@ -569,7 +587,7 @@ static void gen_ir_inst(IRInst *in, Operand *pending_args, int *pending_arg_cap)
 
             if (dst_r < 0)
                 store_temp_gpr(in->dst, "%rax");
-            return;
+            return in;
         }
 
         // General pointer dereference
@@ -580,7 +598,7 @@ static void gen_ir_inst(IRInst *in, Operand *pending_args, int *pending_arg_cap)
             else
                 emit_asm("movsd (%%rax), %%xmm0");
             store_temp_xmm(in->dst, 0);
-            return;
+            return in;
         }
         if (ty->size == 1)
             emit_asm("%s (%%rax), %%eax", ty->is_unsigned ? "movzbl" : "movsbl");
@@ -592,7 +610,7 @@ static void gen_ir_inst(IRInst *in, Operand *pending_args, int *pending_arg_cap)
         else
             emit_asm("movq (%%rax), %%rax");
         store_temp_gpr(in->dst, "%rax");
-        return;
+        return in;
     }
 
     case IR_STORE: {
@@ -607,7 +625,7 @@ static void gen_ir_inst(IRInst *in, Operand *pending_args, int *pending_arg_cap)
                     emit_asm("movss %%xmm0, %d(%%rbp)", off);
                 else
                     emit_asm("movsd %%xmm0, %d(%%rbp)", off);
-                return;
+                return in;
             }
             if (in->src2.kind == OP_IMM) {
                 if (ty->size == 1)
@@ -618,7 +636,7 @@ static void gen_ir_inst(IRInst *in, Operand *pending_args, int *pending_arg_cap)
                     emit_asm("movl $%lld, %d(%%rbp)", (long long)(int32_t)in->src2.ival, off);
                 else
                     emit_asm("movq $%lld, %d(%%rbp)", (long long)in->src2.ival, off);
-                return;
+                return in;
             }
             load_op_gpr(in->src2, "%rax", "%eax");
             if (ty->size == 1)
@@ -629,7 +647,7 @@ static void gen_ir_inst(IRInst *in, Operand *pending_args, int *pending_arg_cap)
                 emit_asm("movl %%eax, %d(%%rbp)", off);
             else
                 emit_asm("movq %%rax, %d(%%rbp)", off);
-            return;
+            return in;
         }
 
         // General pointer store
@@ -640,7 +658,7 @@ static void gen_ir_inst(IRInst *in, Operand *pending_args, int *pending_arg_cap)
                 emit_asm("movss %%xmm0, (%%rdi)");
             else
                 emit_asm("movsd %%xmm0, (%%rdi)");
-            return;
+            return in;
         }
         load_op_gpr(in->src2, "%rax", "%eax");
         if (ty->size == 1)
@@ -651,7 +669,7 @@ static void gen_ir_inst(IRInst *in, Operand *pending_args, int *pending_arg_cap)
             emit_asm("movl %%eax, (%%rdi)");
         else
             emit_asm("movq %%rax, (%%rdi)");
-        return;
+        return in;
     }
 
     case IR_MEMZERO:
@@ -659,7 +677,7 @@ static void gen_ir_inst(IRInst *in, Operand *pending_args, int *pending_arg_cap)
         emit_asm("movl $0, %%eax");
         emit_asm("movl $%d, %%ecx", in->src1.var->ty->size);
         emit_asm("rep stosb");
-        return;
+        return in;
 
     case IR_MEMCPY:
         if (in->dst.kind == OP_VAR)
@@ -674,7 +692,7 @@ static void gen_ir_inst(IRInst *in, Operand *pending_args, int *pending_arg_cap)
 
         emit_asm("movl $%d, %%ecx", in->aux);
         emit_asm("rep movsb");
-        return;
+        return in;
 
     case IR_NEG:
         if (is_flonum(in->dst.ty)) {
@@ -687,13 +705,13 @@ static void gen_ir_inst(IRInst *in, Operand *pending_args, int *pending_arg_cap)
             emit_asm("negq %%rax");
             store_temp_gpr(in->dst, "%rax");
         }
-        return;
+        return in;
 
     case IR_BITNOT:
         load_op_gpr(in->src1, "%rax", "%eax");
         emit_asm("notq %%rax");
         store_temp_gpr(in->dst, "%rax");
-        return;
+        return in;
 
     case IR_NOT:
         load_op_gpr(in->src1, "%rax", "%eax");
@@ -701,7 +719,7 @@ static void gen_ir_inst(IRInst *in, Operand *pending_args, int *pending_arg_cap)
         emit_asm("sete %%al");
         emit_asm("movzbl %%al, %%eax");
         store_temp_gpr(in->dst, "%rax");
-        return;
+        return in;
 
     case IR_ADD: case IR_SUB: case IR_MUL: case IR_DIV: case IR_MOD:
     case IR_BITAND: case IR_BITOR: case IR_BITXOR:
@@ -723,18 +741,27 @@ static void gen_ir_inst(IRInst *in, Operand *pending_args, int *pending_arg_cap)
             case IR_LT:
             case IR_LE:
                 emit_asm(is_f32 ? "ucomiss %%xmm1, %%xmm0" : "ucomisd %%xmm1, %%xmm0");
+                if (can_fuse_cmp_branch(in)) {
+                    IRInst *br = in->next;
+                    bool on_true = (br->op == IR_JNZ);
+                    const char *jcc = NULL;
+                    if (in->op == IR_LT) jcc = on_true ? "jb" : "jae";
+                    else if (in->op == IR_LE) jcc = on_true ? "jbe" : "ja";
+                    emit_asm("%s %s", jcc, br->src2.label);
+                    return br;
+                }
                 if (in->op == IR_EQ)      emit_asm("sete %%al");
                 else if (in->op == IR_NE) emit_asm("setne %%al");
                 else if (in->op == IR_LT) emit_asm("setb %%al");
                 else if (in->op == IR_LE) emit_asm("setbe %%al");
                 emit_asm("movzbl %%al, %%eax");
                 store_temp_gpr(in->dst, "%rax");
-                return;
+                return in;
             default:
                 break;
             }
             store_temp_xmm(in->dst, 0);
-            return;
+            return in;
         }
 
         // Integer & pointer binary operations
@@ -775,6 +802,20 @@ static void gen_ir_inst(IRInst *in, Operand *pending_args, int *pending_arg_cap)
             break;
         case IR_EQ: case IR_NE: case IR_LT: case IR_LE:
             emit_asm("cmp%c %s, %s", is_64 ? 'q' : 'l', di, ax);
+            if (can_fuse_cmp_branch(in)) {
+                IRInst *br = in->next;
+                bool on_true = (br->op == IR_JNZ);
+                const char *jcc = NULL;
+                switch (in->op) {
+                case IR_EQ: jcc = on_true ? "je"  : "jne"; break;
+                case IR_NE: jcc = on_true ? "jne" : "je";  break;
+                case IR_LT: jcc = on_true ? (is_uns ? "jb"  : "jl")  : (is_uns ? "jae" : "jge"); break;
+                case IR_LE: jcc = on_true ? (is_uns ? "jbe" : "jle") : (is_uns ? "ja"  : "jg");  break;
+                default: break;
+                }
+                emit_asm("%s %s", jcc, br->src2.label);
+                return br;
+            }
             if (in->op == IR_EQ)      emit_asm("sete %%al");
             else if (in->op == IR_NE) emit_asm("setne %%al");
             else if (in->op == IR_LT) emit_asm(is_uns ? "setb %%al" : "setl %%al");
@@ -785,7 +826,7 @@ static void gen_ir_inst(IRInst *in, Operand *pending_args, int *pending_arg_cap)
             break;
         }
         store_temp_gpr(in->dst, "%rax");
-        return;
+        return in;
     }
 
     case IR_ARG:
@@ -794,7 +835,7 @@ static void gen_ir_inst(IRInst *in, Operand *pending_args, int *pending_arg_cap)
             if (in->ret_ty && is_aggregate(in->ret_ty))
                 pending_args[in->aux].ty = in->ret_ty;
         }
-        return;
+        return in;
 
     case IR_CALL: {
         Type *ret_ty = in->ret_ty ? in->ret_ty : in->dst.ty;
@@ -968,7 +1009,7 @@ for (int i = 0; i < in->aux; i++) {
                 store_temp_gpr(in->dst, "%rax");
             }
         }
-        return;
+        return in;
     }
 
     case IR_RET:
@@ -992,7 +1033,7 @@ for (int i = 0; i < in->aux; i++) {
             }
         }
         emit_asm("jmp .L.return.%s", cur_fn->fn_obj->name);
-        return;
+        return in;
 
 
     case IR_VA_START: {
@@ -1027,7 +1068,7 @@ for (int i = 0; i < in->aux; i++) {
         emit_asm("leaq %d(%%rbp), %%rdx", 16 + stack_named * 8);
         emit_asm("movq %%rdx, 8(%%rdi)");                      // ap->overflow_arg_area
         emit_asm("movq %%rax, 16(%%rdi)");                     // ap->reg_save_area
-        return;
+        return in;
     }
 
     case IR_VA_ARG: {
@@ -1067,7 +1108,7 @@ for (int i = 0; i < in->aux; i++) {
             else
                 emit_asm("movsd (%%rdx), %%xmm0");
             store_temp_xmm(in->dst, 0);
-            return;
+            return in;
         }
 
         // Integer / pointer argument: check gp_offset (offset 0) < 48
@@ -1099,28 +1140,30 @@ for (int i = 0; i < in->aux; i++) {
         else
             emit_asm("movq (%%rdx), %%rax");
         store_temp_gpr(in->dst, "%rax");
-        return;
+        return in;
     }
     case IR_BSWAP16: {
         load_op_gpr(in->src1, "%rax", "%eax");
         emit_asm("rolw $8, %%ax");
         emit_asm("movzwl %%ax, %%eax");
         store_temp_gpr(in->dst, "%rax");
-        return;
+        return in;
     }
     case IR_BSWAP32: {
         load_op_gpr(in->src1, "%rax", "%eax");
         emit_asm("bswapl %%eax");
         store_temp_gpr(in->dst, "%rax");
-        return;
+        return in;
     }
     case IR_BSWAP64: {
         load_op_gpr(in->src1, "%rax", "%eax");
         emit_asm("bswapq %%rax");
         store_temp_gpr(in->dst, "%rax");
-        return;
+        return in;
     }
     }
+
+    return in;
 }
 
 
@@ -1287,8 +1330,11 @@ static void allocate_registers(IRFunc *fn, bool enable_regalloc) {
             continue;
         }
 
+        bool fused_cmp = can_fuse_cmp_branch(in);
+
         Operand ops[3] = { in->dst, in->src1, in->src2 };
         for (int k = 0; k < 3; k++) {
+            if (k == 0 && fused_cmp) continue;
             if (ops[k].kind != OP_TEMP) continue;
             int id = ops[k].temp_id;
             if (direct_local_var[id] != NULL || direct_call_fn[id] != NULL) continue;
@@ -1510,7 +1556,7 @@ void codegen_x86(Obj *globals, IRFunc *ir_list, FILE *output, const OptConfig *o
         store_incoming_params(fn);
 
         for (IRInst *in = fn->head; in; in = in->next)
-            gen_ir_inst(in, pending_args, &pending_cap);
+            in = gen_ir_inst(in, pending_args, &pending_cap);
 
         // Epilogue
         fprintf(out, ".L.return.%s:\n", obj->name);
@@ -1538,5 +1584,7 @@ void codegen_x86(Obj *globals, IRFunc *ir_list, FILE *output, const OptConfig *o
         direct_call_fn = NULL;
         free(is_struct_buf);
         is_struct_buf = NULL;
+        free(temp_use_count);
+        temp_use_count = NULL;
     }
 }
