@@ -1044,6 +1044,11 @@ static bool operand_equal(Operand a, Operand b) {
     }
 }
 
+static bool kills_available_loads(IROp op) {
+    return op == IR_STORE || op == IR_MEMCPY || op == IR_MEMZERO ||
+           op == IR_CALL  || op == IR_VA_START || op == IR_VA_ARG;
+}
+
 static bool local_cse(IRFunc *fn) {
     bool changed = false;
 
@@ -1054,16 +1059,19 @@ static bool local_cse(IRFunc *fn) {
 
         // Compare pairs of pure instructions within [block_start, block_end]
         for (IRInst *a = block_start; a != block_end->next; a = a->next) {
-            if (has_side_effects(a->op) || a->op == IR_LOAD ||
+            if (has_side_effects(a->op) ||
                 a->op == IR_MOV || a->op == IR_IMM || a->op == IR_FIMM)
                 continue;
             if (a->dst.kind != OP_TEMP)
                 continue;
 
             for (IRInst *b = a->next; b != block_end->next; b = b->next) {
+                if (a->op == IR_LOAD && kills_available_loads(b->op))
+                    break;
+
                 if (b->op == a->op &&
                     b->dst.kind == OP_TEMP &&
-                    is_noop_cast(b->dst.ty, a->dst.ty) &&
+                    same_value_repr(b->dst.ty, a->dst.ty) &&
                     operand_equal(a->src1, b->src1) &&
                     operand_equal(a->src2, b->src2)) {
                     b->op = IR_MOV;
