@@ -854,6 +854,10 @@ static bool has_side_effects(IROp op) {
     }
 }
 
+static bool is_flonum(Type *ty) {
+    return ty && (ty->kind == TY_FLOAT || ty->kind == TY_DOUBLE || ty->kind == TY_LDOUBLE);
+}
+
 // Treat integer-to-integer and pointer-to-integer casts of identical byte size as no-ops
 static bool is_noop_cast(Type *dst, Type *src) {
     if (!dst || !src) return dst == src;
@@ -1274,6 +1278,19 @@ static bool promote_locals_to_temps(IRFunc *fn) {
     return true;
 }
 
+// Returns n >= 0 if val == 2^n and n < max_bits, otherwise -1.
+static int exact_log2_u64(int64_t val, int max_bits) {
+    if (val <= 0)
+        return -1;
+    uint64_t u = (uint64_t)val;
+    if ((u & (u - 1)) != 0)
+        return -1;
+    int shift = 0;
+    while ((u >>= 1) != 0)
+        shift++;
+    return (shift < max_bits) ? shift : -1;
+}
+
 void optimize_tac(IRFunc *ir_list, const OptConfig *opt) {
     if (!opt)
         return;
@@ -1394,6 +1411,44 @@ void optimize_tac(IRFunc *ir_list, const OptConfig *opt) {
                             in->src1 = op_imm(res, in->dst.ty);
                             in->src2 = op_none();
                             changed = true;
+                        }
+                    }
+                    if (in->op == IR_MUL && !is_flonum(in->src1.ty)) {
+                        int max_bits = (in->src1.ty && in->src1.ty->size == 8) ? 64 : 32;
+                        Operand var_op = {0};
+                        int64_t imm = 0;
+                        bool has_imm = false;
+
+                        if (in->src2.kind == OP_IMM) {
+                            var_op = in->src1;
+                            imm = in->src2.ival;
+                            has_imm = true;
+                        } else if (in->src1.kind == OP_IMM) {
+                            var_op = in->src2;
+                            imm = in->src1.ival;
+                            has_imm = true;
+                        }
+
+                        if (has_imm) {
+                            if (imm == 0) {
+                                in->op = IR_IMM;
+                                in->src1 = op_imm(0, in->dst.ty);
+                                in->src2 = op_none();
+                                changed = true;
+                            } else if (imm == 1) {
+                                in->op = IR_MOV;
+                                in->src1 = var_op;
+                                in->src2 = op_none();
+                                changed = true;
+                            } else {
+                                int shift = exact_log2_u64(imm, max_bits);
+                                if (shift > 0) {
+                                    in->op = IR_SHL;
+                                    in->src1 = var_op;
+                                    in->src2 = op_imm(shift, in->src2.ty ? in->src2.ty : ty_int);
+                                    changed = true;
+                                }
+                            }
                         }
                     }
                 }
